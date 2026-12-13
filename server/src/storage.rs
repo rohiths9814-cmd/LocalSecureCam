@@ -1,0 +1,137 @@
+//! Disk checks and the automatic cleanup of old footage.
+
+use crate::config::Config;
+use crate::library::parse_date;
+use chrono::{Duration, Local, NaiveDate};
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// True when `path` is the top of a mounted drive (its device differs from its parent's).
+pub fn is_mount_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    match path.parent() {
+        None => true, // "/"
+        Some(parent) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new("/")
+            } else {
+                parent
+            };
+            std::fs::metadata(parent).is_ok_and(|p| p.dev() != meta.dev())
+        }
+    }
+}
+
+/// Is it safe to write recordings right now?
+pub fn storage_ready(cfg: &Config) -> bool {
+    match &cfg.require_mount {
+        Some(m) => is_mount_point(m),
+        None => true,
+    }
+}
+
+/// Free space, as a percentage, on the drive holding `path`.
+pub fn free_percent(path: &Path) -> Option<u64> {
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` is a valid out-pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 || st.f_blocks == 0 {
+        return None;
+    }
+    Some((st.f_bavail as u128 * 100 / st.f_blocks as u128) as u64)
+}
+
+/// Every <camera>/<date> folder under the recordings folder, for all cameras
+/// on disk (including ones since removed from the config).
+fn date_folders(root: &Path) -> Vec<(NaiveDate, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(cams) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for cam in cams.flatten().filter(|e| e.path().is_dir()) {
+        let Ok(days) = std::fs::read_dir(cam.path()) else {
+            continue;
+        };
+        for day in days.flatten() {
+            let path = day.path();
+            if let Some(d) = day.file_name().to_str().and_then(parse_date)
+                && path.is_dir()
+            {
+                out.push((d, path));
+            }
+        }
+    }
+    out
+}
+
+fn remove(path: &Path) -> bool {
+    tracing::info!("cleanup: deleting {}", path.display());
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!("cleanup: could not delete {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+/// Deletes footage older than `keep_days`, then the oldest days (across all
+/// cameras) until free space is back above `min_free_percent`. Today's
+/// folders are never deleted.
+pub fn cleanup(cfg: &Config) {
+    let root = &cfg.recordings_dir;
+    if !storage_ready(cfg) || !root.is_dir() {
+        return;
+    }
+    let today = Local::now().date_naive();
+    let cutoff = today - Duration::days(cfg.retention.keep_days);
+
+    let mut folders = date_folders(root);
+    folders.retain(|(d, p)| !(*d < cutoff && remove(p)));
+
+    folders.retain(|(d, _)| *d != today);
+    folders.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut queue = folders.into_iter();
+    while free_percent(root).is_some_and(|f| f < cfg.retention.min_free_percent) {
+        match queue.next() {
+            Some((_, p)) => {
+                // A failed delete moves on to the next folder instead of retrying forever.
+                remove(&p);
+            }
+            None => {
+                tracing::warn!("cleanup: disk still low on space, only today's footage is left");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_is_a_mount_point() {
+        assert!(is_mount_point(Path::new("/")));
+        assert!(!is_mount_point(Path::new("/definitely/not/here")));
+        assert!(free_percent(Path::new("/")).is_some());
+    }
+
+    #[test]
+    fn oldest_first_across_cameras() {
+        let root = std::env::temp_dir().join(format!("lsc-st-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for p in ["camera1/2026-12-10", "camera2/2026-12-01", "camera1/notes"] {
+            std::fs::create_dir_all(root.join(p)).unwrap();
+        }
+        let mut f = date_folders(&root);
+        f.sort();
+        assert_eq!(f.len(), 2);
+        assert!(f[0].1.ends_with("camera2/2026-12-01"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

@@ -1,0 +1,596 @@
+//! One supervisor task per camera runs ffmpeg for recording (and live view),
+//! and a second runs the motion detector. Each task owns its ffmpeg process,
+//! so start, stop, stall and restart handling can't race each other.
+
+use crate::config::{CameraConfig, Config};
+use crate::motion::{self, MotionEvent, Tracker};
+use crate::storage::storage_ready;
+use chrono::{Duration as ChronoDuration, Local, NaiveDateTime};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::watch;
+use tokio::time::sleep;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Status {
+    Stopped,
+    Starting,
+    Recording,
+    Reconnecting,
+    /// The recordings drive isn't mounted, so nothing is written.
+    NoStorage,
+}
+
+pub struct Camera {
+    pub cfg: CameraConfig,
+    status: Mutex<Status>,
+    live_ready: Mutex<bool>,
+    wanted: watch::Sender<bool>,
+    tracker: Mutex<Tracker>,
+    last_motion: Mutex<Option<NaiveDateTime>>,
+}
+
+impl Camera {
+    pub fn new(cfg: CameraConfig) -> Arc<Camera> {
+        let (wanted, _) = watch::channel(false);
+        Arc::new(Camera {
+            cfg,
+            status: Mutex::new(Status::Stopped),
+            live_ready: Mutex::new(false),
+            wanted,
+            tracker: Mutex::new(Tracker::default()),
+            last_motion: Mutex::new(None),
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.cfg.id
+    }
+    pub fn status(&self) -> Status {
+        *self.status.lock().unwrap()
+    }
+    fn set_status(&self, s: Status) {
+        *self.status.lock().unwrap() = s;
+    }
+    pub fn live_ready(&self) -> bool {
+        *self.live_ready.lock().unwrap()
+    }
+    pub fn last_motion(&self) -> Option<NaiveDateTime> {
+        *self.last_motion.lock().unwrap()
+    }
+    pub fn ongoing_event(&self) -> Option<MotionEvent> {
+        self.tracker.lock().unwrap().ongoing().cloned()
+    }
+    pub fn is_wanted(&self) -> bool {
+        *self.wanted.borrow()
+    }
+    pub fn start(&self) {
+        self.wanted.send_replace(true);
+    }
+    pub fn stop(&self) {
+        self.wanted.send_replace(false);
+    }
+
+    /// Saves the current motion event if it has gone quiet (or unconditionally with `force`).
+    pub fn flush_motion(&self, root: &Path, gap: ChronoDuration, force: bool) {
+        let done = {
+            let mut t = self.tracker.lock().unwrap();
+            if force {
+                t.finish()
+            } else {
+                t.expire(Local::now().naive_local(), gap)
+            }
+        };
+        if let Some(ev) = done {
+            save_event(root, self.id(), &ev);
+        }
+    }
+}
+
+fn save_event(root: &Path, camera: &str, ev: &MotionEvent) {
+    tracing::info!(
+        "[{camera}] motion {} to {} (peak {:.3})",
+        ev.start,
+        ev.end,
+        ev.peak
+    );
+    // The recorder creates the camera folder only when the drive is ready, so
+    // this keeps events off the SD card while the drive is unplugged.
+    if !root.join(camera).is_dir() {
+        tracing::warn!("[{camera}] recordings folder missing; motion event not saved");
+        return;
+    }
+    if let Err(e) = motion::append_event(root, camera, ev) {
+        tracing::error!("[{camera}] could not save motion event: {e}");
+    }
+}
+
+// ===================== helpers =====================
+
+/// Sleeps for `d`, returning early if the camera is stopped.
+async fn sleep_unless_stopped(d: Duration, rx: &mut watch::Receiver<bool>) {
+    let deadline = sleep(d);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return,
+            r = rx.changed() => if r.is_err() || !*rx.borrow() { return },
+        }
+    }
+}
+
+/// Waits until the camera is wanted. Returns false if the app is shutting down.
+async fn wait_until_wanted(rx: &mut watch::Receiver<bool>) -> bool {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Asks ffmpeg to finish cleanly (SIGTERM closes the current file properly),
+/// and kills it if it hasn't exited after 5 seconds.
+async fn terminate(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        // SAFETY: sending a signal to our own child process.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    let _ = child.kill().await;
+}
+
+/// Reads ffmpeg output line by line. `on_line` returns true for lines worth logging.
+fn read_lines<R, F>(reader: R, mut on_line: F)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    F: FnMut(&str) + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            on_line(&line);
+        }
+    });
+}
+
+/// `-progress` lines look like "key=value"; anything else is a real message.
+fn is_progress_line(line: &str) -> bool {
+    line.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty() && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    })
+}
+
+fn input_args(url: &str) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    if url.starts_with("rtsp://") || url.starts_with("rtsps://") {
+        a.extend(["-rtsp_transport", "tcp"].map(String::from));
+    } else if !url.contains("://") {
+        // A local file (handy for testing without a camera): play it in real time.
+        a.push("-re".into());
+    }
+    a
+}
+
+/// Hides any password in an RTSP URL before it goes to the log.
+fn redact(url: &str) -> String {
+    match (url.find("://"), url.rfind('@')) {
+        (Some(s), Some(at)) if at > s => format!("{}://***@{}", &url[..s], &url[at + 1..]),
+        _ => url.to_string(),
+    }
+}
+
+/// Local time to the whole second (matches the clip file names).
+fn now() -> NaiveDateTime {
+    use chrono::Timelike;
+    let t = Local::now().naive_local();
+    t.with_nanosecond(0).unwrap_or(t)
+}
+
+/// Shared "last time ffmpeg said anything" clock, for stall detection.
+#[derive(Clone)]
+struct Heartbeat(Arc<Mutex<Instant>>);
+impl Heartbeat {
+    fn new() -> Self {
+        Heartbeat(Arc::new(Mutex::new(Instant::now())))
+    }
+    fn beat(&self) {
+        *self.0.lock().unwrap() = Instant::now();
+    }
+    fn silent_for(&self) -> Duration {
+        self.0.lock().unwrap().elapsed()
+    }
+}
+
+// ===================== recording =====================
+
+/// Prepares this camera's live-view folder. Live view is skipped (and
+/// recording carries on) if the folder can't be written.
+fn prepare_live_dir(cfg: &Config, cam: &str) -> Option<PathBuf> {
+    if !cfg.live.enabled {
+        return None;
+    }
+    let dir = cfg.live.dir.join(cam);
+    let attempt = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        for e in std::fs::read_dir(&dir)?.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+        let probe = dir.join(".probe");
+        std::fs::write(&probe, b"ok")?;
+        std::fs::remove_file(probe)
+    })();
+    match attempt {
+        Ok(()) => Some(dir),
+        Err(e) => {
+            tracing::warn!("[{cam}] live view off, can't use {}: {e}", dir.display());
+            None
+        }
+    }
+}
+
+fn record_command(
+    cfg: &Config,
+    cam: &CameraConfig,
+    out_dir: &Path,
+    live: Option<&Path>,
+) -> Command {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(input_args(&cam.url));
+    args.extend(
+        [
+            "-probesize",
+            "10M",
+            "-analyzeduration",
+            "10M",
+            "-fflags",
+            "+genpts",
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
+        .map(String::from),
+    );
+    args.extend(["-i".into(), cam.url.clone()]);
+    args.extend(
+        [
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-movflags",
+            "+frag_keyframe+empty_moov",
+            "-f",
+            "segment",
+            "-segment_atclocktime",
+            "1",
+            "-reset_timestamps",
+            "1",
+            "-strftime",
+            "1",
+        ]
+        .map(String::from),
+    );
+    args.extend([
+        "-segment_time".into(),
+        cfg.recording.segment_seconds.to_string(),
+    ]);
+    args.push(
+        out_dir
+            .join("%Y-%m-%d_%H-%M-%S.mp4")
+            .to_string_lossy()
+            .into_owned(),
+    );
+
+    if let Some(live) = live {
+        args.extend(["-map", "0:v:0", "-c:v", "copy", "-f", "hls"].map(String::from));
+        args.extend(["-hls_time".into(), cfg.live.segment_seconds.to_string()]);
+        args.extend(
+            [
+                "-hls_list_size",
+                "6",
+                "-hls_flags",
+                "delete_segments+omit_endlist",
+            ]
+            .map(String::from),
+        );
+        args.extend([
+            "-hls_segment_filename".into(),
+            live.join("seg_%05d.ts").to_string_lossy().into_owned(),
+        ]);
+        args.push(live.join("index.m3u8").to_string_lossy().into_owned());
+    }
+
+    let mut cmd = Command::new(&cfg.ffmpeg);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+enum Ended {
+    Exited,
+    Stalled,
+    Restart(&'static str),
+    Stopped,
+}
+
+pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
+    let id = cam.id().to_string();
+    let mut rx = cam.wanted.subscribe();
+    let stall = Duration::from_secs(cfg.recording.stall_timeout_seconds);
+    let forced = Duration::from_secs(cfg.recording.forced_restart_minutes * 60);
+    let reconnect = Duration::from_secs(cfg.recording.reconnect_delay_seconds);
+    let mut warned_storage = false;
+
+    loop {
+        if !*rx.borrow() {
+            cam.set_status(Status::Stopped);
+            *cam.live_ready.lock().unwrap() = false;
+        }
+        if !wait_until_wanted(&mut rx).await {
+            return;
+        }
+
+        if !storage_ready(&cfg) {
+            if !warned_storage {
+                tracing::error!(
+                    "[{id}] recordings drive is not mounted; not recording until it is"
+                );
+                warned_storage = true;
+            }
+            cam.set_status(Status::NoStorage);
+            sleep_unless_stopped(Duration::from_secs(30), &mut rx).await;
+            continue;
+        }
+        warned_storage = false;
+
+        let day = Local::now().date_naive();
+        let out_dir = crate::library::date_dir(&cfg.recordings_dir, &id, day);
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            tracing::error!("[{id}] can't create {}: {e}", out_dir.display());
+            cam.set_status(Status::NoStorage);
+            sleep_unless_stopped(Duration::from_secs(30), &mut rx).await;
+            continue;
+        }
+        let live = prepare_live_dir(&cfg, &id);
+
+        cam.set_status(Status::Starting);
+        let mut child = match record_command(&cfg, &cam.cfg, &out_dir, live.as_deref()).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("[{id}] can't start ffmpeg ({}): {e}", cfg.ffmpeg.display());
+                cam.set_status(Status::Reconnecting);
+                sleep_unless_stopped(reconnect, &mut rx).await;
+                continue;
+            }
+        };
+        tracing::info!(
+            "[{id}] recording {} to {}",
+            redact(&cam.cfg.url),
+            out_dir.display()
+        );
+
+        let hb = Heartbeat::new();
+        {
+            let (hb1, cam2) = (hb.clone(), cam.clone());
+            read_lines(child.stdout.take().unwrap(), move |line| {
+                hb1.beat();
+                // ffmpeg reports progress once it is actually writing frames.
+                if line.starts_with("progress=") && cam2.status() == Status::Starting {
+                    cam2.set_status(Status::Recording);
+                    *cam2.live_ready.lock().unwrap() = cam2.is_wanted();
+                }
+            });
+            let (hb2, id2) = (hb.clone(), id.clone());
+            read_lines(child.stderr.take().unwrap(), move |line| {
+                hb2.beat();
+                tracing::warn!("[{id2}] ffmpeg: {line}");
+            });
+        }
+        *cam.live_ready.lock().unwrap() = false;
+
+        let started = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let ended = loop {
+            tokio::select! {
+                _ = child.wait() => break Ended::Exited,
+                r = rx.changed() => if r.is_err() || !*rx.borrow() { break Ended::Stopped },
+                _ = tick.tick() => {
+                    if hb.silent_for() > stall {
+                        break Ended::Stalled;
+                    }
+                    if !forced.is_zero() && started.elapsed() > forced {
+                        break Ended::Restart("periodic restart");
+                    }
+                    if Local::now().date_naive() != day {
+                        break Ended::Restart("new day folder");
+                    }
+                }
+            }
+        };
+        *cam.live_ready.lock().unwrap() = false;
+
+        match ended {
+            Ended::Exited => {
+                tracing::warn!(
+                    "[{id}] ffmpeg exited, reconnecting in {}s",
+                    reconnect.as_secs()
+                );
+                cam.set_status(Status::Reconnecting);
+                sleep_unless_stopped(reconnect, &mut rx).await;
+            }
+            Ended::Stalled => {
+                tracing::warn!("[{id}] ffmpeg stalled, restarting");
+                cam.set_status(Status::Reconnecting);
+                terminate(&mut child).await;
+                sleep_unless_stopped(Duration::from_secs(3), &mut rx).await;
+            }
+            Ended::Restart(why) => {
+                tracing::info!("[{id}] {why}");
+                terminate(&mut child).await;
+            }
+            Ended::Stopped => {
+                tracing::info!("[{id}] recording stopped");
+                terminate(&mut child).await;
+            }
+        }
+    }
+}
+
+// ===================== motion =====================
+
+fn motion_command(cfg: &Config, cam: &CameraConfig) -> Command {
+    let url = cam.motion_url.as_deref().unwrap_or(&cam.url);
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:2",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(input_args(url));
+    if cfg.motion.keyframes_only {
+        args.extend(["-skip_frame", "nokey"].map(String::from));
+    }
+    args.extend([
+        "-i".into(),
+        url.to_string(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+    ]);
+    let filter = format!(
+        "scale=320:-2,select='gt(scene,{:.4})',metadata=print:file=-:direct=1",
+        cfg.motion.threshold
+    );
+    args.extend(["-vf".into(), filter, "-f".into(), "null".into(), "-".into()]);
+
+    let mut cmd = Command::new(&cfg.ffmpeg);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>) {
+    if !cfg.motion.enabled {
+        return;
+    }
+    let id = cam.id().to_string();
+    let mut rx = cam.wanted.subscribe();
+    let stall = Duration::from_secs(cfg.recording.stall_timeout_seconds);
+    let gap = ChronoDuration::seconds(cfg.motion.event_gap_seconds);
+    let reconnect = Duration::from_secs(cfg.recording.reconnect_delay_seconds.max(5));
+
+    loop {
+        if !wait_until_wanted(&mut rx).await {
+            return;
+        }
+        let mut child = match motion_command(&cfg, &cam.cfg).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("[{id}] can't start motion detector: {e}");
+                sleep_unless_stopped(reconnect, &mut rx).await;
+                continue;
+            }
+        };
+        tracing::info!(
+            "[{id}] motion detection on (threshold {})",
+            cfg.motion.threshold
+        );
+
+        let hb = Heartbeat::new();
+        {
+            let (hb1, cam2, root) = (hb.clone(), cam.clone(), cfg.recordings_dir.clone());
+            read_lines(child.stdout.take().unwrap(), move |line| {
+                hb1.beat();
+                if let Some(score) = motion::parse_score(line) {
+                    let at = now();
+                    *cam2.last_motion.lock().unwrap() = Some(at);
+                    let finished = cam2.tracker.lock().unwrap().hit(at, score, gap);
+                    if let Some(ev) = finished {
+                        save_event(&root, cam2.id(), &ev);
+                    }
+                }
+            });
+            let (hb2, id2) = (hb.clone(), id.clone());
+            read_lines(child.stderr.take().unwrap(), move |line| {
+                hb2.beat();
+                if !is_progress_line(line) {
+                    tracing::warn!("[{id2}] motion ffmpeg: {line}");
+                }
+            });
+        }
+
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let stopped = loop {
+            tokio::select! {
+                _ = child.wait() => break false,
+                r = rx.changed() => if r.is_err() || !*rx.borrow() { break true },
+                _ = tick.tick() => if hb.silent_for() > stall { break false },
+            }
+        };
+        terminate(&mut child).await;
+        if stopped {
+            cam.flush_motion(&cfg.recordings_dir, gap, true);
+        } else {
+            tracing::warn!(
+                "[{id}] motion detector stopped, restarting in {}s",
+                reconnect.as_secs()
+            );
+            sleep_unless_stopped(reconnect, &mut rx).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_passwords() {
+        assert_eq!(
+            redact("rtsp://admin:secret@10.0.0.2:554/s1"),
+            "rtsp://***@10.0.0.2:554/s1"
+        );
+        assert_eq!(redact("rtsp://10.0.0.2:554/"), "rtsp://10.0.0.2:554/");
+    }
+
+    #[test]
+    fn progress_lines() {
+        assert!(is_progress_line("out_time_us=15000000"));
+        assert!(is_progress_line("progress=continue"));
+        assert!(!is_progress_line(
+            "[rtsp @ 0x55] method DESCRIBE failed: 401 Unauthorized"
+        ));
+    }
+}

@@ -1,0 +1,185 @@
+//! LocalSecureCam: a small CCTV recorder (NVR) for a Raspberry Pi.
+//!
+//!   localsecurecam [--config PATH]   run the recorder and dashboard
+//!   localsecurecam hash-password     make a password hash for the config
+
+mod auth;
+mod camera;
+mod config;
+mod library;
+mod motion;
+mod storage;
+mod web;
+
+use camera::Camera;
+use config::Config;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+const DEFAULT_CONFIG: &str = "/etc/localsecurecam/config.toml";
+
+fn usage() -> ! {
+    eprintln!(
+        "usage:\n  localsecurecam [--config PATH]\n  localsecurecam hash-password\n\n\
+         The config path can also come from LSC_CONFIG (default {DEFAULT_CONFIG})."
+    );
+    std::process::exit(2);
+}
+
+fn hash_password_cli() {
+    let pw = rpassword::prompt_password("New password: ").unwrap_or_default();
+    let again = rpassword::prompt_password("Same password again: ").unwrap_or_default();
+    if pw != again {
+        eprintln!("The passwords don't match.");
+        std::process::exit(1);
+    }
+    if pw.chars().count() < 10 {
+        eprintln!("Use at least 10 characters.");
+        std::process::exit(1);
+    }
+    match auth::hash_password(&pw) {
+        Ok(h) => println!("{h}"),
+        Err(e) => {
+            eprintln!("Could not hash the password: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut config_path = std::env::var("LSC_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or(DEFAULT_CONFIG.into());
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "hash-password" => {
+                hash_password_cli();
+                return;
+            }
+            "--config" | "-c" => {
+                config_path = args.next().map(PathBuf::from).unwrap_or_else(|| usage())
+            }
+            "--help" | "-h" => usage(),
+            _ => usage(),
+        }
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("LSC_LOG")
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_target(false)
+        .init();
+
+    let cfg = match Config::load(&config_path) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        }
+    };
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2) // plenty for a Pi; ffmpeg does the heavy work
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(run(cfg));
+}
+
+async fn run(cfg: Arc<Config>) {
+    let app = Arc::new(web::App {
+        cameras: cfg.cameras.iter().cloned().map(Camera::new).collect(),
+        auth: auth::Auth::new(cfg.auth.clone()),
+        cfg: cfg.clone(),
+    });
+
+    let mut workers = Vec::new();
+    for cam in &app.cameras {
+        workers.push(tokio::spawn(camera::run_recorder(cfg.clone(), cam.clone())));
+        workers.push(tokio::spawn(camera::run_motion(cfg.clone(), cam.clone())));
+        if cam.cfg.autostart {
+            cam.start();
+        }
+    }
+
+    // Save motion events once they go quiet.
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let gap = chrono::Duration::seconds(app.cfg.motion.event_gap_seconds);
+            let mut tick = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                for c in &app.cameras {
+                    c.flush_motion(&app.cfg.recordings_dir, gap, false);
+                }
+            }
+        });
+    }
+
+    // Delete old footage on a schedule.
+    {
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            let every = Duration::from_secs(cfg.retention.cleanup_interval_minutes.max(1) * 60);
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                let cfg = cfg.clone();
+                let _ = tokio::task::spawn_blocking(move || storage::cleanup(&cfg)).await;
+            }
+        });
+    }
+
+    let listener = match tokio::net::TcpListener::bind(&cfg.listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("can't listen on {}: {e}", cfg.listen);
+            std::process::exit(1);
+        }
+    };
+    tracing::info!("dashboard on http://{}", cfg.listen);
+
+    let server = axum::serve(
+        listener,
+        web::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal());
+    if let Err(e) = server.await {
+        tracing::error!("web server error: {e}");
+    }
+
+    // Stop every camera so ffmpeg closes its files cleanly.
+    tracing::info!("shutting down");
+    for c in &app.cameras {
+        c.stop();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(7), async {
+        for c in &app.cameras {
+            while c.status() != camera::Status::Stopped {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            c.flush_motion(&cfg.recordings_dir, chrono::Duration::zero(), true);
+        }
+    })
+    .await;
+    for w in workers {
+        w.abort();
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = term.recv() => {},
+    }
+}

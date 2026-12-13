@@ -1,0 +1,57 @@
+# LocalSecureCam settings. Copy to /etc/localsecurecam/config.toml and edit.
+
+# Address and port for the dashboard. 0.0.0.0 means "any network interface".
+listen = "0.0.0.0:8080"
+
+# Where footage is stored: a folder on the mounted pendrive/SSD.
+recordings_dir = "/mnt/cctv/recordings"
+
+# Don't record unless this is a mounted drive. Stops the app filling the
+# Pi's SD card when the pendrive isn't plugged in. Remove to turn off.
+require_mount = "/mnt/cctv"
+
+ffmpeg = "/usr/bin/ffmpeg"
+
+[recording]
+segment_seconds = 300          # one file per 5 minutes
+forced_restart_minutes = 120   # restart ffmpeg every 2 hours (0 = never)
+stall_timeout_seconds = 30     # restart ffmpeg if it goes quiet this long
+reconnect_delay_seconds = 7
+
+[retention]
+keep_days = 7
+min_free_percent = 15
+cleanup_interval_minutes = 30
+
+[live]
+enabled = true
+dir = "/dev/shm/localsecurecam-live"   # in RAM, so live view doesn't wear the SD card
+segment_seconds = 2
+
+[motion]
+enabled = true
+threshold = 0.02          # 0 to 1; lower catches smaller movement (and more noise)
+keyframes_only = true     # much lighter on the Pi
+event_gap_seconds = 20    # motion closer together than this is one event
+
+[auth]
+username = "admin"
+# Paste the output of `localsecurecam hash-password` here, or put it in
+# /etc/localsecurecam/env as LSC_PASSWORD_HASH=... (see README).
+# password_hash = "$argon2id$v=19$..."
+session_days = 7
+max_failed_logins = 5
+lockout_minutes = 15
+secure_cookies = false    # set true if you serve the dashboard over HTTPS
+
+[[cameras]]
+id = "camera1"
+name = "Camera 1"
+url = "rtsp://192.168.31.196:554/"
+# A low-resolution sub-stream makes motion detection cheaper, if the camera has one:
+# motion_url = "rtsp://192.168.31.196:554/stream2"
+
+[[cameras]]
+id = "camera2"
+name = "Camera 2"
+url = "rtsp://192.168.31.107:554/"

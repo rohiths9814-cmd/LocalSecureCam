@@ -1,0 +1,547 @@
+//! HTTP routes: the dashboard, login, recordings, live view and the JSON API.
+
+use crate::auth::{Auth, COOKIE, Session, tokens_match};
+use crate::camera::Camera;
+use crate::config::Config;
+use crate::library::{self, DATE_FMT, parse_date};
+use crate::motion::{self, MotionEvent};
+use crate::storage::{free_percent, storage_ready};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Form, Json, Router};
+use chrono::{Duration, Local, NaiveDateTime};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
+
+pub struct App {
+    pub cfg: Arc<Config>,
+    pub cameras: Vec<Arc<Camera>>,
+    pub auth: Auth,
+}
+
+type Shared = Arc<App>;
+
+pub fn router(app: Shared) -> Router {
+    let protected = Router::new()
+        .route("/", get(index))
+        .route("/api/session", get(session_info))
+        .route("/api/cameras", get(list_cameras))
+        .route("/api/cameras/{id}/start", post(start_camera))
+        .route("/api/cameras/{id}/stop", post(stop_camera))
+        .route("/api/cameras/{id}/dates", get(dates))
+        .route("/api/cameras/{id}/recordings", get(recordings))
+        .route("/api/cameras/{id}/recordings/{file}", get(recording_file))
+        .route("/api/cameras/{id}/events", get(events))
+        .route("/api/cameras/{id}/live/{file}", get(live_file))
+        .route("/logout", post(logout))
+        .route_layer(middleware::from_fn_with_state(app.clone(), require_login));
+
+    Router::new()
+        .merge(protected)
+        .route("/login", get(login_page).post(login))
+        .route("/health", get(health))
+        .route("/static/{file}", get(static_file))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(app)
+}
+
+// ===================== errors =====================
+
+struct ApiError(StatusCode, &'static str);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+fn camera(app: &App, id: &str) -> Result<Arc<Camera>, ApiError> {
+    app.cameras
+        .iter()
+        .find(|c| c.id() == id)
+        .cloned()
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "unknown camera"))
+}
+
+// ===================== security =====================
+
+#[derive(Clone)]
+struct SessionToken(String);
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.to_string())
+}
+
+/// A browser always sends Origin on a cross-site POST, so a mismatch with
+/// Host means another site is trying to submit to us.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let origin_host = origin.split_once("://").map(|(_, h)| h).unwrap_or("");
+    !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+}
+
+async fn require_login(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
+    let token = cookie_value(req.headers(), COOKIE);
+    let Some((token, session)) = token.and_then(|t| app.auth.session(&t).map(|s| (t, s))) else {
+        if req.uri().path().starts_with("/api/") {
+            return ApiError(StatusCode::UNAUTHORIZED, "login required").into_response();
+        }
+        return Redirect::to("/login").into_response();
+    };
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        let token_ok = req
+            .headers()
+            .get("x-csrf-token")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|t| tokens_match(t, &session.csrf));
+        if !token_ok || !same_origin(req.headers()) {
+            return ApiError(StatusCode::FORBIDDEN, "missing or wrong CSRF token").into_response();
+        }
+    }
+    req.extensions_mut().insert(session);
+    req.extensions_mut().insert(SessionToken(token));
+    next.run(req).await
+}
+
+const CSP: &str = "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self'; \
+img-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self'; \
+frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    let mut set = |name: &'static str, value: &'static str| {
+        if !h.contains_key(name) {
+            h.insert(name, HeaderValue::from_static(value));
+        }
+    };
+    set("x-content-type-options", "nosniff");
+    set("x-frame-options", "DENY");
+    set("referrer-policy", "no-referrer");
+    set("content-security-policy", CSP);
+    if is_api {
+        set("cache-control", "no-store");
+    }
+    res
+}
+
+fn session_cookie(app: &App, token: &str, max_age_secs: u64) -> HeaderValue {
+    let secure = if app.auth.secure_cookies() {
+        "; Secure"
+    } else {
+        ""
+    };
+    HeaderValue::from_str(&format!(
+        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}{secure}"
+    ))
+    .expect("cookie is ASCII")
+}
+
+// ===================== pages and login =====================
+
+const INDEX_HTML: &str = include_str!("../static/index.html");
+const LOGIN_HTML: &str = include_str!("../static/login.html");
+const APP_JS: &str = include_str!("../static/app.js");
+const STYLE_CSS: &str = include_str!("../static/style.css");
+const LOGIN_JS: &str = include_str!("../static/login.js");
+
+fn page(body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn index() -> Response {
+    page(INDEX_HTML)
+}
+
+async fn login_page() -> Response {
+    page(LOGIN_HTML)
+}
+
+async fn static_file(Path(file): Path<String>) -> Response {
+    let (ct, body) = match file.as_str() {
+        "app.js" => ("text/javascript; charset=utf-8", APP_JS),
+        "style.css" => ("text/css; charset=utf-8", STYLE_CSS),
+        "login.js" => ("text/javascript; charset=utf-8", LOGIN_JS),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, ct),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    username: String,
+    password: String,
+}
+
+async fn login(
+    State(app): State<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    if !same_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ip = addr.ip();
+    if app.auth.is_locked(ip) {
+        return Redirect::to("/login?locked").into_response();
+    }
+    let ok = if form.username.len() > 128 || form.password.len() > 1024 {
+        false
+    } else {
+        let _slot = app.auth.verify_slots.acquire().await;
+        let app2 = app.clone();
+        let user = form.username.clone();
+        tokio::task::spawn_blocking(move || app2.auth.verify(&user, &form.password))
+            .await
+            .unwrap_or(false)
+    };
+    if !ok {
+        tracing::warn!("login: failed attempt from {ip}");
+        let locked = app.auth.login_failed(ip);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        return Redirect::to(if locked {
+            "/login?locked"
+        } else {
+            "/login?error"
+        })
+        .into_response();
+    }
+    app.auth.login_succeeded(ip);
+    tracing::info!("login: {} signed in from {ip}", form.username);
+    let (token, _) = app.auth.create_session();
+    let cookie = session_cookie(&app, &token, app.auth.session_max_age().as_secs());
+    let mut res = Redirect::to("/").into_response();
+    res.headers_mut().insert(header::SET_COOKIE, cookie);
+    res
+}
+
+async fn logout(State(app): State<Shared>, Extension(token): Extension<SessionToken>) -> Response {
+    app.auth.end_session(&token.0);
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    res.headers_mut()
+        .insert(header::SET_COOKIE, session_cookie(&app, "", 0));
+    res
+}
+
+async fn session_info(Extension(s): Extension<Session>) -> Json<serde_json::Value> {
+    Json(json!({ "username": s.username, "csrfToken": s.csrf }))
+}
+
+// ===================== health =====================
+
+async fn health(State(app): State<Shared>) -> Json<serde_json::Value> {
+    let cameras: serde_json::Map<String, serde_json::Value> = app
+        .cameras
+        .iter()
+        .map(|c| (c.id().to_string(), json!(c.status())))
+        .collect();
+    Json(json!({
+        "diskFreePercent": free_percent(&app.cfg.recordings_dir),
+        "storageReady": storage_ready(&app.cfg),
+        "cameras": cameras,
+    }))
+}
+
+// ===================== cameras =====================
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CameraInfo {
+    id: String,
+    name: String,
+    status: crate::camera::Status,
+    enabled: bool,
+    live: bool,
+    motion_enabled: bool,
+    last_motion: Option<NaiveDateTime>,
+}
+
+fn camera_info(app: &App, c: &Camera) -> CameraInfo {
+    CameraInfo {
+        id: c.id().to_string(),
+        name: c.cfg.display_name().to_string(),
+        status: c.status(),
+        enabled: c.is_wanted(),
+        live: c.live_ready(),
+        motion_enabled: app.cfg.motion.enabled,
+        last_motion: c.last_motion(),
+    }
+}
+
+async fn list_cameras(State(app): State<Shared>) -> Json<Vec<CameraInfo>> {
+    Json(app.cameras.iter().map(|c| camera_info(&app, c)).collect())
+}
+
+async fn start_camera(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Json<CameraInfo>, ApiError> {
+    let c = camera(&app, &id)?;
+    tracing::info!("[{id}] start requested");
+    c.start();
+    Ok(Json(camera_info(&app, &c)))
+}
+
+async fn stop_camera(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Json<CameraInfo>, ApiError> {
+    let c = camera(&app, &id)?;
+    tracing::info!("[{id}] stop requested");
+    c.stop();
+    Ok(Json(camera_info(&app, &c)))
+}
+
+// ===================== recordings and events =====================
+
+#[derive(Deserialize)]
+struct DateQuery {
+    date: String,
+}
+
+async fn dates(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let c = camera(&app, &id)?;
+    let root = app.cfg.recordings_dir.clone();
+    let list = tokio::task::spawn_blocking(move || library::list_dates(&root, c.id()))
+        .await
+        .unwrap_or_default();
+    Ok(Json(
+        list.iter()
+            .map(|d| d.format(DATE_FMT).to_string())
+            .collect(),
+    ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EventInfo {
+    #[serde(flatten)]
+    event: MotionEvent,
+    ongoing: bool,
+}
+
+fn events_for(app: &App, c: &Camera, date: chrono::NaiveDate) -> Vec<EventInfo> {
+    let mut list: Vec<EventInfo> = motion::read_events(&app.cfg.recordings_dir, c.id(), date)
+        .into_iter()
+        .map(|event| EventInfo {
+            event,
+            ongoing: false,
+        })
+        .collect();
+    if let Some(ev) = c.ongoing_event().filter(|e| e.start.date() == date) {
+        list.push(EventInfo {
+            event: ev,
+            ongoing: true,
+        });
+    }
+    list
+}
+
+async fn events(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<DateQuery>,
+) -> Result<Json<Vec<EventInfo>>, ApiError> {
+    let c = camera(&app, &id)?;
+    let date =
+        parse_date(&q.date).ok_or(ApiError(StatusCode::BAD_REQUEST, "date must be YYYY-MM-DD"))?;
+    let app2 = app.clone();
+    let list = tokio::task::spawn_blocking(move || events_for(&app2, &c, date))
+        .await
+        .unwrap_or_default();
+    Ok(Json(list))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SegmentInfo {
+    file: String,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    size_bytes: u64,
+    motion: bool,
+}
+
+async fn recordings(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<DateQuery>,
+) -> Result<Json<Vec<SegmentInfo>>, ApiError> {
+    let c = camera(&app, &id)?;
+    let date =
+        parse_date(&q.date).ok_or(ApiError(StatusCode::BAD_REQUEST, "date must be YYYY-MM-DD"))?;
+    let app2 = app.clone();
+    let list = tokio::task::spawn_blocking(move || {
+        let segs = library::list_segments(&app2.cfg.recordings_dir, c.id(), date);
+        let evs = events_for(&app2, &c, date);
+        let seg_len = Duration::seconds(app2.cfg.recording.segment_seconds as i64);
+        let now = Local::now().naive_local();
+        let mut out = Vec::with_capacity(segs.len());
+        for (i, s) in segs.iter().enumerate() {
+            let mut end = s.start + seg_len;
+            if let Some(next) = segs.get(i + 1) {
+                end = end.min(next.start);
+            }
+            end = end.min(now.max(s.start));
+            let motion = evs
+                .iter()
+                .any(|e| e.event.start < end && e.event.end >= s.start);
+            out.push(SegmentInfo {
+                file: s.file.clone(),
+                start: s.start,
+                end,
+                size_bytes: s.size_bytes,
+                motion,
+            });
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+struct DownloadQuery {
+    download: Option<String>,
+}
+
+async fn serve_file(
+    path: std::path::PathBuf,
+    req: Request,
+    content_type: &'static str,
+) -> Response {
+    match ServeFile::new(path).oneshot(req).await {
+        Ok(res) => {
+            let mut res = res.map(Body::new);
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            res
+        }
+        Err(never) => match never {},
+    }
+}
+
+async fn recording_file(
+    State(app): State<Shared>,
+    Path((id, file)): Path<(String, String)>,
+    Query(q): Query<DownloadQuery>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let c = camera(&app, &id)?;
+    let root = app.cfg.recordings_dir.clone();
+    let f = file.clone();
+    let path = tokio::task::spawn_blocking(move || library::find_segment(&root, c.id(), &f))
+        .await
+        .ok()
+        .flatten()
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "no such recording"))?;
+    let mut res = serve_file(path, req, "video/mp4").await;
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if q.download.is_some() {
+        // `id` and `file` were validated above, so they're safe in a header.
+        let v = format!("attachment; filename=\"{id}_{file}\"");
+        if let Ok(v) = HeaderValue::from_str(&v) {
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+    Ok(res)
+}
+
+async fn live_file(
+    State(app): State<Shared>,
+    Path((id, file)): Path<(String, String)>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let c = camera(&app, &id)?;
+    if !app.cfg.live.enabled || !library::is_live_file(&file) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such file"));
+    }
+    let path = app.cfg.live.dir.join(c.id()).join(&file);
+    if !path.is_file() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "live view isn't running"));
+    }
+    let ct = if file.ends_with(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else {
+        "video/mp2t"
+    };
+    let mut res = serve_file(path, req, ct).await;
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_check() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("192.168.31.10:8080"));
+        assert!(same_origin(&h));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://192.168.31.10:8080"),
+        );
+        assert!(same_origin(&h));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!same_origin(&h));
+    }
+
+    #[test]
+    fn reads_cookie() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; lsc_session=abc; b=2"),
+        );
+        assert_eq!(cookie_value(&h, "lsc_session").as_deref(), Some("abc"));
+        assert_eq!(cookie_value(&h, "missing"), None);
+    }
+}

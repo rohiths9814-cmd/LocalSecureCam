@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LocalSecureCam</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <!-- hls.js plays live view in browsers without built-in HLS. Pinned version with an integrity hash. -->
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js"
+          integrity="sha384-OYXwUsBNRex9vwWB4Qxhv5BJQXmysScivKT6Q/AC3xiCOcczxtUcVMrTZ4DbM7M2"
+          crossorigin="anonymous" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>LocalSecureCam</h1>
+    <span id="disk" class="muted"></span>
+    <div class="spacer"></div>
+    <button id="logout" class="ghost" type="button">Sign out</button>
+  </header>
+
+  <nav id="cameras" class="tabs" aria-label="Cameras"></nav>
+
+  <main>
+    <section class="card">
+      <div class="card-head">
+        <h2>Live</h2>
+        <span id="status" class="status"></span>
+        <span id="last-motion" class="muted"></span>
+        <div class="spacer"></div>
+        <button id="toggle-rec" type="button"></button>
+      </div>
+      <video id="live" muted playsinline autoplay controls></video>
+      <p id="live-msg" class="muted"></p>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Recordings</h2>
+        <div class="spacer"></div>
+        <select id="date" aria-label="Day"></select>
+        <label class="check"><input type="checkbox" id="motion-only"> Motion only</label>
+      </div>
+      <div id="timeline" class="timeline" role="button" tabindex="0"
+           title="Click a time to play from there">
+        <div id="timeline-bars" class="bars"></div>
+        <div id="timeline-hours" class="hours"></div>
+      </div>
+      <p class="legend muted"><span class="key rec"></span> recorded <span class="key motion"></span> motion</p>
+      <video id="player" controls playsinline preload="metadata"></video>
+      <p id="now-playing" class="muted"></p>
+      <ul id="clips" class="clips"></ul>
+      <p id="clips-msg" class="muted"></p>
+    </section>
+  </main>
+</body>
+</html>
