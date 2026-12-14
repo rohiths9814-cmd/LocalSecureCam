@@ -9,11 +9,14 @@ mod alerts;
 mod auth;
 mod camera;
 mod config;
+mod detect;
 mod export;
+mod fcm;
 mod finisher;
 mod health;
 mod library;
 mod motion;
+mod sightings;
 mod storage;
 mod web;
 
@@ -30,7 +33,8 @@ fn usage() -> ! {
     eprintln!(
         "usage:\n  localsecurecam [--config PATH]\n  localsecurecam hash-password\n  \
          localsecurecam check-config [--config PATH]\n  \
-         localsecurecam test-alert [CAMERA] [--config PATH]\n\n\
+         localsecurecam test-alert [CAMERA] [--config PATH]\n  \
+         localsecurecam find-people PHOTO.jpg [--model PATH]\n\n\
          The config path can also come from LSC_CONFIG (default {DEFAULT_CONFIG})."
     );
     std::process::exit(2);
@@ -56,6 +60,51 @@ fn hash_password_cli() {
     }
 }
 
+/// Checks one photo for people and saves a copy with boxes drawn on it.
+fn find_people_cli(mut args: impl Iterator<Item = String>) {
+    let mut photo = None;
+    let mut model = PathBuf::from(config::DEFAULT_PERSON_MODEL);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--model" => model = args.next().map(PathBuf::from).unwrap_or_else(|| usage()),
+            p if photo.is_none() && !p.starts_with('-') => photo = Some(PathBuf::from(p)),
+            _ => usage(),
+        }
+    }
+    let Some(photo) = photo else { usage() };
+    let run = || -> Result<(), String> {
+        let jpeg = std::fs::read(&photo).map_err(|e| format!("{}: {e}", photo.display()))?;
+        let d = detect::Detector::load(&model)?;
+        let started = std::time::Instant::now();
+        let people = d.people(&jpeg, 0.4)?;
+        println!(
+            "{} people found in {:.2} s",
+            people.len(),
+            started.elapsed().as_secs_f32()
+        );
+        for p in &people {
+            println!(
+                "  {:.0}% sure, at ({:.0}, {:.0})-({:.0}, {:.0})",
+                p.score * 100.0,
+                p.x0,
+                p.y0,
+                p.x1,
+                p.y1
+            );
+        }
+        if let Some(marked) = detect::mark_people(&jpeg, &people) {
+            let out = photo.with_extension("people.jpg");
+            std::fs::write(&out, marked).map_err(|e| e.to_string())?;
+            println!("Marked copy: {}", out.display());
+        }
+        Ok(())
+    };
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
 enum Cmd {
     Run,
     CheckConfig,
@@ -72,6 +121,10 @@ fn main() {
         match a.as_str() {
             "hash-password" => {
                 hash_password_cli();
+                return;
+            }
+            "find-people" => {
+                find_people_cli(args);
                 return;
             }
             "check-config" => cmd = Cmd::CheckConfig,
@@ -182,6 +235,9 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
     if a.ntfy.is_some() {
         services.push("ntfy");
     }
+    if a.fcm.is_some() {
+        services.push("the phone app");
+    }
     println!(
         "\nAlerts:      {}{}",
         if a.enabled { "on" } else { "off" },
@@ -203,6 +259,34 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
             if a.on_camera_offline { "yes" } else { "no" },
             if a.on_storage { "yes" } else { "no" },
         );
+    }
+    let d = &cfg.detection;
+    if d.enabled {
+        let model_ok = d.model.is_file();
+        println!(
+            "People:      on ({}, checks every {} s, {:.0}% sure){}",
+            if d.hours.trim().is_empty() {
+                "any time".to_string()
+            } else {
+                d.hours.clone()
+            },
+            d.every_seconds,
+            d.min_score * 100.0,
+            if model_ok {
+                String::new()
+            } else {
+                format!(
+                    "\n             MODEL MISSING: {} (run install.sh again)",
+                    d.model.display()
+                )
+            }
+        );
+    }
+    if let Some(f) = &a.fcm {
+        match fcm::Fcm::load(&f.service_account) {
+            Ok(k) => println!("App alerts:  Firebase project {}", k.project()),
+            Err(e) => println!("App alerts:  NOT WORKING: {e}"),
+        }
     }
     let b = &cfg.backup;
     if b.enabled {

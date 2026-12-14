@@ -1,11 +1,16 @@
 import 'package:flutter/material.dart';
 
 import 'api.dart';
+import 'push.dart';
 import 'screens/home.dart';
 import 'screens/login.dart';
 import 'theme.dart';
 
-void main() => runApp(const LocalSecureCamApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Push.init();
+  runApp(const LocalSecureCamApp());
+}
 
 class LocalSecureCamApp extends StatelessWidget {
   const LocalSecureCamApp({super.key});

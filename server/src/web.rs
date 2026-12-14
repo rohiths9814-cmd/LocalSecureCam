@@ -49,6 +49,14 @@ pub fn router(app: Shared) -> Router {
             get(recording_file).delete(delete_recording),
         )
         .route("/api/cameras/{id}/events", get(events))
+        .route(
+            "/api/cameras/{id}/people/{date}/{file}",
+            get(person_picture),
+        )
+        .route("/api/people", get(people))
+        .route("/api/push", get(push_info))
+        .route("/api/push/register", post(push_register))
+        .route("/api/push/unregister", post(push_unregister))
         .route("/api/cameras/{id}/live/{file}", get(live_file))
         .route("/api/cameras/{id}/thumbs/{file}", get(thumbnail))
         .route("/api/cameras/{id}/verify", get(verify))
@@ -556,6 +564,8 @@ struct SegmentInfo {
     thumbnail: bool,
     /// "done", "waiting", "failed", or null when it isn't being backed up.
     backup: Option<crate::finisher::BackupState>,
+    /// A person was seen during this clip.
+    person: bool,
 }
 
 async fn recordings(
@@ -573,6 +583,13 @@ async fn recordings(
         let seg_len = Duration::seconds(app2.cfg.recording.segment_seconds as i64);
         let now = Local::now().naive_local();
         let mut done_by_folder = std::collections::HashMap::new();
+        // A clip can start late the day before, so look a day either side.
+        let seen: Vec<NaiveDateTime> = [date.pred_opt(), Some(date), date.succ_opt()]
+            .into_iter()
+            .flatten()
+            .flat_map(|d| crate::sightings::read(&app2.cfg.recordings_dir, c.id(), d))
+            .map(|s| s.at)
+            .collect();
         let mut out = Vec::with_capacity(segs.len());
         for (i, s) in segs.iter().enumerate() {
             let mut end = s.start + seg_len;
@@ -596,7 +613,9 @@ async fn recordings(
                     .or_insert_with(|| crate::finisher::backed_up_in(&folder));
                 app2.finisher.backup_state(p, done)
             });
+            let person = seen.iter().any(|t| *t >= s.start && *t < end);
             out.push(SegmentInfo {
+                person,
                 thumbnail,
                 backup,
                 file: s.file.clone(),
@@ -727,6 +746,118 @@ async fn live_file(
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(res)
+}
+
+// ===================== people and app alerts =====================
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonInfo {
+    camera: String,
+    camera_name: String,
+    date: String,
+    #[serde(flatten)]
+    sighting: crate::sightings::Sighting,
+}
+
+/// Everyone seen on a day, all cameras, newest first.
+async fn people(
+    State(app): State<Shared>,
+    Query(q): Query<DateQuery>,
+) -> Result<Json<Vec<PersonInfo>>, ApiError> {
+    let date =
+        parse_date(&q.date).ok_or(ApiError(StatusCode::BAD_REQUEST, "date must be YYYY-MM-DD"))?;
+    let app2 = app.clone();
+    let list = tokio::task::spawn_blocking(move || {
+        let mut out: Vec<PersonInfo> = app2
+            .cameras
+            .iter()
+            .flat_map(|c| {
+                crate::sightings::read(&app2.cfg.recordings_dir, c.id(), date)
+                    .into_iter()
+                    .map(|s| PersonInfo {
+                        camera: c.id().to_string(),
+                        camera_name: c.cfg.display_name().to_string(),
+                        date: date.format(DATE_FMT).to_string(),
+                        sighting: s,
+                    })
+            })
+            .collect();
+        out.sort_by_key(|p| std::cmp::Reverse(p.sighting.at));
+        out
+    })
+    .await
+    .unwrap_or_default();
+    Ok(Json(list))
+}
+
+async fn person_picture(
+    State(app): State<Shared>,
+    Path((id, date, file)): Path<(String, String, String)>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let c = camera(&app, &id)?;
+    let date = parse_date(&date).ok_or(ApiError(StatusCode::NOT_FOUND, "no such picture"))?;
+    let root = app.cfg.recordings_dir.clone();
+    let path = tokio::task::spawn_blocking(move || {
+        crate::sightings::picture_path(&root, c.id(), date, &file)
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "no such picture"))?;
+    let mut res = serve_file(path, req, "image/jpeg").await;
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
+    );
+    Ok(res)
+}
+
+async fn push_info(State(app): State<Shared>) -> Json<serde_json::Value> {
+    Json(json!({
+        "appAlerts": app.alerts.app_alerts(),
+        "alertsOn": app.cfg.alerts.enabled,
+        "personDetection": app.alerts.detecting(),
+        "phones": app.alerts.phones.count(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct PushBody {
+    token: String,
+}
+
+async fn push_register(
+    State(app): State<Shared>,
+    Extension(session): Extension<Session>,
+    Json(b): Json<PushBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !crate::fcm::valid_token(&b.token) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "that isn't a phone token",
+        ));
+    }
+    app.alerts
+        .phones
+        .add(&b.token, &session.username)
+        .map_err(|e| {
+            tracing::warn!("couldn't save a phone for app alerts: {e}");
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "couldn't save the phone")
+        })?;
+    tracing::info!("{} turned on app alerts on a phone", session.username);
+    Ok(Json(
+        json!({ "ok": true, "appAlerts": app.alerts.app_alerts() }),
+    ))
+}
+
+async fn push_unregister(
+    State(app): State<Shared>,
+    Json(b): Json<PushBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let removed = app.alerts.phones.remove(&b.token).unwrap_or(false);
+    Ok(Json(json!({ "ok": true, "removed": removed })))
 }
 
 // ===================== thumbnails, verify and export =====================

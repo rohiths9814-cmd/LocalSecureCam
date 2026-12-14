@@ -44,7 +44,8 @@ class Clip {
         sizeBytes = (j['sizeBytes'] as num).toInt(),
         motion = j['motion'] as bool,
         thumbnail = (j['thumbnail'] as bool?) ?? false,
-        backup = j['backup'] as String?;
+        backup = j['backup'] as String?,
+        person = (j['person'] as bool?) ?? false;
   final String file;
   final String start;
   final String end;
@@ -54,6 +55,30 @@ class Clip {
 
   /// 'done', 'waiting', 'failed', or null when it isn't being backed up.
   final String? backup;
+
+  /// Person detection saw someone during this clip.
+  final bool person;
+}
+
+/// A person seen by the Pi's person detection.
+class Sighting {
+  Sighting.fromJson(Map<String, dynamic> j)
+      : camera = j['camera'] as String,
+        cameraName = j['cameraName'] as String,
+        date = j['date'] as String,
+        at = j['at'] as String,
+        score = (j['score'] as num).toDouble(),
+        count = (j['count'] as num).toInt(),
+        picture = j['picture'] as String;
+  final String camera;
+  final String cameraName;
+  final String date;
+
+  /// Local time, e.g. 2026-12-14T22:15:03
+  final String at;
+  final double score;
+  final int count;
+  final String picture;
 }
 
 class Api {
@@ -255,6 +280,44 @@ class Api {
     if (total > 0 && got != total) {
       throw ApiException(500, 'The download stopped early.');
     }
+  }
+
+  Future<List<Sighting>> people(String date) async =>
+      ((await _get('/api/people?date=${Uri.encodeComponent(date)}')) as List)
+          .map((j) => Sighting.fromJson(j as Map<String, dynamic>))
+          .toList();
+
+  Uri personPictureUri(String camera, String date, String picture) => uri(
+      '${_cam(camera)}/people/${Uri.encodeComponent(date)}/${Uri.encodeComponent(picture)}');
+
+  /// Whether the Pi can send app alerts, and whether person detection is on.
+  Future<Map<String, dynamic>> pushInfo() async =>
+      (await _get('/api/push')) as Map<String, dynamic>;
+
+  Future<void> registerPush(String token) =>
+      _post('/api/push/register', {'token': token});
+
+  Future<void> unregisterPush(String token) =>
+      _post('/api/push/unregister', {'token': token});
+
+  /// Fetches a person picture using the saved sign-in, for notifications
+  /// that arrive while the app is closed. Null if the Pi can't be reached.
+  static Future<List<int>?> fetchPersonPicture(
+      String camera, String date, String picture) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final server = prefs.getString('server');
+      final cookie = await _storage.read(key: 'cookie');
+      if (server == null || cookie == null) return null;
+      final api = Api._(server, cookie, null);
+      final res = await http.get(api.personPictureUri(camera, date, picture),
+          headers: {'Cookie': cookie}).timeout(const Duration(seconds: 6));
+      api._client.close();
+      if (res.statusCode == 200 && res.bodyBytes.length > 100) {
+        return res.bodyBytes;
+      }
+    } catch (_) {}
+    return null;
   }
 
   Uri thumbUri(String id, String file) =>

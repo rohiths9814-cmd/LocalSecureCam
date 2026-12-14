@@ -4,19 +4,29 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// App alerts need your own Firebase project: put its google-services.json in
+// this folder (android/app). Without it the app builds and works, minus alerts.
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+} else {
+    logger.warn("No android/app/google-services.json, so this build can't get app alerts.")
+}
+
 android {
-    namespace = "com.localsecurecam.localsecurecam"
+    namespace = "com.lomivara.localsecurecam"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
+        // Needed by flutter_local_notifications.
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.localsecurecam.localsecurecam"
+        applicationId = "com.lomivara.localsecurecam"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
@@ -46,4 +56,8 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 }

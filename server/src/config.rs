@@ -41,6 +41,8 @@ pub struct Config {
     pub backup: BackupConfig,
     #[serde(default)]
     pub export: ExportConfig,
+    #[serde(default)]
+    pub detection: DetectionConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -262,6 +264,8 @@ pub struct AlertsConfig {
     pub snapshot: bool,
     pub telegram: Option<TelegramConfig>,
     pub ntfy: Option<NtfyConfig>,
+    /// Push notifications to the LocalSecureCam phone app, through Firebase.
+    pub fcm: Option<FcmConfig>,
 }
 
 impl Default for AlertsConfig {
@@ -278,6 +282,7 @@ impl Default for AlertsConfig {
             snapshot: true,
             telegram: None,
             ntfy: None,
+            fcm: None,
         }
     }
 }
@@ -301,6 +306,42 @@ pub struct NtfyConfig {
     /// Access token, for a protected topic or your own ntfy server.
     #[serde(default)]
     pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FcmConfig {
+    /// The Firebase service account key (JSON) downloaded from the Firebase
+    /// console. Keep it readable only by the service user.
+    pub service_account: PathBuf,
+}
+
+/// Person detection: when motion is seen, a picture is checked for people.
+/// With it on, motion alerts become person alerts.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DetectionConfig {
+    pub enabled: bool,
+    /// The YOLOX-Nano ONNX model; install.sh downloads it here.
+    pub model: PathBuf,
+    /// How sure (0 to 1) the model must be that it's a person.
+    pub min_score: f32,
+    /// While motion goes on, check a new picture at most this often.
+    pub every_seconds: u64,
+    /// Only check in these hours, e.g. "18:00-06:00". Empty means any time.
+    pub hours: String,
+}
+
+impl Default for DetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: PathBuf::from(DEFAULT_PERSON_MODEL),
+            min_score: 0.5,
+            every_seconds: 10,
+            hours: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -384,6 +425,9 @@ impl Hours {
         }
     }
 }
+
+/// Where install.sh puts the person detection model.
+pub const DEFAULT_PERSON_MODEL: &str = "/usr/local/share/localsecurecam/yolox_nano.onnx";
 
 fn default_listen() -> String {
     "0.0.0.0:8080".into()
@@ -520,6 +564,16 @@ impl Config {
                 "backup is enabled but backup.remote is empty (e.g. \"gdrive:LocalSecureCam\")"
                     .into(),
             );
+        }
+        if !self.detection.hours.trim().is_empty() && Hours::parse(&self.detection.hours).is_none()
+        {
+            return Err(format!(
+                "detection.hours {:?} should look like \"18:00-06:00\"",
+                self.detection.hours
+            ));
+        }
+        if !(0.05..=0.99).contains(&self.detection.min_score) {
+            return Err("detection.min_score should be between 0.05 and 0.99".into());
         }
         if !self.backup.hours.trim().is_empty() && Hours::parse(&self.backup.hours).is_none() {
             return Err(format!(

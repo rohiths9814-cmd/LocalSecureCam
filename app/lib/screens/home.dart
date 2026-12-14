@@ -5,6 +5,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import '../api.dart';
+import '../push.dart';
+import 'alerts.dart';
 import 'health.dart';
 import 'live.dart';
 import 'login.dart';
@@ -42,17 +44,29 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _error;
   Timer? _timer;
 
+  final _alertsKey = GlobalKey<AlertsViewState>();
+
   @override
   void initState() {
     super.initState();
     _refresh();
     _timer = Timer.periodic(const Duration(seconds: 15), (_) => _refresh());
+    Push.opened.addListener(_showAlerts);
+    if (Push.opened.value > 0) _tab = 1;
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    Push.opened.removeListener(_showAlerts);
     super.dispose();
+  }
+
+  /// A tapped alert notification opens the Alerts tab.
+  void _showAlerts() {
+    if (!mounted) return;
+    setState(() => _tab = 1);
+    _alertsKey.currentState?.reload();
   }
 
   Future<void> _refresh() async {
@@ -478,6 +492,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     final pages = [
       _cameraList(),
+      AlertsView(key: _alertsKey, api: widget.api, cameras: _cameras),
       HealthView(health: _health, error: _error, onRefresh: _refresh),
     ];
     return Scaffold(
@@ -486,7 +501,7 @@ class _HomeScreenState extends State<HomeScreen> {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(_tab == 0 ? 'Home' : 'Health',
+            Text(const ['Home', 'Alerts', 'Health'][_tab],
                 style: Theme.of(context).textTheme.headlineMedium),
             Text('LocalSecureCam',
                 style: Theme.of(context).textTheme.bodySmall),
@@ -506,6 +521,7 @@ class _HomeScreenState extends State<HomeScreen> {
             tooltip: 'Sign out',
             icon: const Icon(Icons.logout_rounded),
             onPressed: () async {
+              await Push.disableFor(widget.api);
               await widget.api.logout();
               _toLogin();
             },
@@ -522,6 +538,11 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: Icon(Icons.videocam_outlined),
             selectedIcon: Icon(Icons.videocam_rounded),
             label: 'Cameras',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.person_search_outlined),
+            selectedIcon: Icon(Icons.person_search_rounded),
+            label: 'Alerts',
           ),
           NavigationDestination(
             icon: Icon(

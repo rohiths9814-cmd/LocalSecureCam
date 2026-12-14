@@ -21,9 +21,20 @@ String hhmm(String iso) {
 }
 
 class RecordingsScreen extends StatefulWidget {
-  const RecordingsScreen({super.key, required this.api, required this.camera});
+  const RecordingsScreen(
+      {super.key,
+      required this.api,
+      required this.camera,
+      this.date,
+      this.peopleOnly = false});
   final Api api;
   final Camera camera;
+
+  /// Open on this day (YYYY-MM-DD) instead of the newest.
+  final String? date;
+
+  /// Start with only the clips where a person was seen.
+  final bool peopleOnly;
 
   @override
   State<RecordingsScreen> createState() => _RecordingsScreenState();
@@ -37,7 +48,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
 
   /// Clips being saved to the phone, with progress from 0 to 1.
   final Map<String, double> _saving = {};
-  _Filter _filter = _Filter.all;
+  late _Filter _filter = widget.peopleOnly ? _Filter.people : _Filter.all;
   String? _message = 'Loading…';
 
   @override
@@ -51,7 +62,9 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
       final d = await widget.api.dates(widget.camera.id);
       setState(() {
         _dates = d;
-        _date = d.isEmpty ? null : d.first;
+        _date = d.contains(widget.date)
+            ? widget.date
+            : (d.isEmpty ? null : d.first);
         _message = d.isEmpty ? 'No recordings for this camera yet.' : null;
       });
       if (_date != null) await _loadDay();
@@ -237,6 +250,11 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
                       spacing: 6,
                       runSpacing: 4,
                       children: [
+                        if (c.person)
+                          const Pill(
+                              label: 'Person',
+                              color: AppColors.red,
+                              icon: Icons.person_rounded),
                         if (c.motion)
                           const Pill(
                               label: 'Motion',
@@ -292,6 +310,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
     final shown = _clips
         .where((c) => switch (_filter) {
               _Filter.motion => c.motion,
+              _Filter.people => c.person,
               _Filter.backedUp => c.backup == 'done',
               _Filter.all => true,
             })
@@ -351,6 +370,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
               segments: const [
                 ButtonSegment(value: _Filter.all, label: Text('All')),
                 ButtonSegment(value: _Filter.motion, label: Text('Motion')),
+                ButtonSegment(value: _Filter.people, label: Text('People')),
                 ButtonSegment(
                     value: _Filter.backedUp, label: Text('Backed up')),
               ],
@@ -386,9 +406,12 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
                               padding: const EdgeInsets.all(40),
                               child: Center(
                                 child: Text(
-                                  _filter == _Filter.motion
-                                      ? 'No motion on this day.'
-                                      : 'Nothing backed up on this day yet.',
+                                  switch (_filter) {
+                                    _Filter.motion => 'No motion on this day.',
+                                    _Filter.people =>
+                                      'No people seen on this day.',
+                                    _ => 'Nothing backed up on this day yet.',
+                                  },
                                   style: t.bodyLarge
                                       ?.copyWith(color: AppColors.muted),
                                 ),
@@ -410,7 +433,7 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
   }
 }
 
-enum _Filter { all, motion, backedUp }
+enum _Filter { all, motion, people, backedUp }
 
 class _Placeholder extends StatelessWidget {
   const _Placeholder();
