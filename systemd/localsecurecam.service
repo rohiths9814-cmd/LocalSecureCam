@@ -1,6 +1,6 @@
 [Unit]
-Description=LocalSecureCam NVR Service
-After=network-online.target
+Description=LocalSecureCam NVR
+After=network-online.target local-fs.target
 Wants=network-online.target
 
 [Service]
@@ -8,20 +8,25 @@ Type=simple
 User=pi
 Group=pi
 
-WorkingDirectory=/home/pi/LocalSecureCam/backend
-
-ExecStart=/usr/bin/java -jar /home/pi/LocalSecureCam/backend/target/backend-1.0.0.jar
+ExecStart=/usr/local/bin/localsecurecam --config /etc/localsecurecam/config.toml
+# Optional: LSC_PASSWORD_HASH, camera passwords and alert tokens used as ${NAME}
+# in config.toml, and LSC_LOG. Keep this file chmod 640 or 600.
+EnvironmentFile=-/etc/localsecurecam/env
+# Keeps small app state (armed/disarmed) in /var/lib/localsecurecam.
+StateDirectory=localsecurecam
 
 Restart=always
 RestartSec=5
-SuccessExitStatus=143
-
-# JVM hardening for Raspberry Pi
-Environment=JAVA_OPTS=-Xms256m -Xmx512m
+# Gives ffmpeg time to close the current recording cleanly.
+TimeoutStopSec=15
 
 StandardOutput=journal
 StandardError=journal
 
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
 [Install]
 WantedBy=multi-user.target
-
