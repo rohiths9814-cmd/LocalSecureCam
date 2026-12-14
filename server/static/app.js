@@ -290,15 +290,86 @@ function playNext() {
   if (i >= 0 && i + 1 < state.segments.length) playSegment(state.segments[i + 1], 0);
 }
 
-// ---------- disk ----------
+// ---------- health ----------
+
+function ago(iso) {
+  if (!iso) return 'never';
+  const then = new Date(iso);
+  const mins = Math.round((Date.now() - then.getTime()) / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins} min ago`;
+  if (mins < 24 * 60) return `${Math.floor(mins / 60)} h ${mins % 60} min ago`;
+  return iso.replace('T', ' ').slice(0, 16);
+}
+
+function renderHealth(h) {
+  const s = h.storage;
+  $('disk').textContent = !s.ready
+    ? 'Recording drive not mounted'
+    : (s.freePercent == null ? '' : `Disk ${s.freePercent}% free`);
+  $('health-sum').className = `status ${h.ok ? 'RECORDING' : 'NO_STORAGE'}`;
+  $('health-sum').textContent = h.ok ? 'All good' : 'Needs attention';
+
+  const rows = h.cameras.map((c) => {
+    const state = !c.wanted ? 'Stopped on purpose' : (c.problem || statusText[c.status] || c.status);
+    const facts = [
+      `last video ${ago(c.lastWrite)}`,
+      `${c.clipsToday} clips today (${fmtSize(c.bytesToday)})`,
+      `${c.restarts} restart${c.restarts === 1 ? '' : 's'}`,
+    ];
+    const li = el('li', { class: c.ok ? '' : 'bad' },
+      el('span', { class: `dot ${c.status}` }),
+      el('strong', { text: c.name }),
+      el('span', { text: state }),
+      el('span', { class: 'muted', text: facts.join(' · ') }));
+    if (c.lastError) {
+      li.append(el('span', { class: 'err', text: `Last error ${c.lastErrorAt ? hhmm(c.lastErrorAt) : ''}: ${c.lastError}` }));
+    }
+    return li;
+  });
+  const space = s.freeBytes != null ? `${fmtSize(s.freeBytes)} free of ${fmtSize(s.totalBytes)} (${s.freePercent}%)` : 'size unknown';
+  rows.push(el('li', { class: s.ready && !s.low ? '' : 'bad' },
+    el('span', { class: `dot ${s.ready && !s.low ? 'RECORDING' : 'NO_STORAGE'}` }),
+    el('strong', { text: 'Drive' }),
+    el('span', { text: !s.ready ? 'Not mounted' : (s.low ? 'Nearly full' : 'OK') }),
+    el('span', { class: 'muted', text: `${s.path} · ${space}` })));
+  $('health-list').replaceChildren(...rows);
+
+  const a = h.alerts;
+  const services = a.services.map((x) => (x === 'telegram' ? 'Telegram' : 'ntfy')).join(' and ');
+  let text;
+  if (!a.services.length) text = 'Alerts aren\'t set up. See the README to add Telegram or ntfy.';
+  else if (!a.enabled) text = `Alerts are off (${services} is set up; turn on alerts.enabled to use it).`;
+  else text = `Alerts on, via ${services}${a.motionHours ? `; motion alerts ${a.motionHours}` : ''}. Last sent ${ago(a.lastSent)}.`;
+  if (a.lastError) text += ` Last failure ${ago(a.lastErrorAt)}: ${a.lastError}`;
+  $('alerts-msg').textContent = text;
+  $('test-alert').hidden = !a.services.length;
+  $('uptime').textContent = `Version ${h.version}, running ${Math.floor(h.uptimeSeconds / 3600)} h ${Math.floor((h.uptimeSeconds % 3600) / 60)} min`;
+}
 
 async function refreshHealth() {
   try {
-    const h = await (await fetch('/health', { credentials: 'same-origin' })).json();
-    $('disk').textContent = !h.storageReady
-      ? 'Recording drive not mounted'
-      : (h.diskFreePercent == null ? '' : `Disk ${h.diskFreePercent}% free`);
+    renderHealth(await api('/api/health'));
   } catch { /* ignore */ }
+}
+
+async function sendTestAlert() {
+  const c = camera();
+  const btn = $('test-alert');
+  btn.disabled = true;
+  $('test-result').textContent = 'Sending…';
+  try {
+    const res = await fetch(`/api/alerts/test${c ? `?camera=${encodeURIComponent(c.id)}` : ''}`, {
+      method: 'POST', credentials: 'same-origin', headers: { 'X-CSRF-Token': state.csrf },
+    });
+    const body = await res.json().catch(() => ({}));
+    $('test-result').textContent = res.ok ? `${body.message}.` : `Not sent: ${body.error || res.status}`;
+  } catch (e) {
+    $('test-result').textContent = `Not sent: ${e.message}`;
+  } finally {
+    btn.disabled = false;
+    refreshHealth();
+  }
 }
 
 // ---------- start ----------
@@ -315,6 +386,7 @@ async function init() {
   $('motion-only').addEventListener('change', renderClips);
   $('timeline').addEventListener('click', playFromTimeline);
   $('player').addEventListener('ended', playNext);
+  $('test-alert').addEventListener('click', sendTestAlert);
   $('player').addEventListener('timeupdate', () => {
     const seg = state.segments.find((s) => s.file === state.playing);
     if (seg) showCursor(secondsOfDay(seg.start) + $('player').currentTime);

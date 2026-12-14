@@ -9,7 +9,8 @@ User=pi
 Group=pi
 
 ExecStart=/usr/local/bin/localsecurecam --config /etc/localsecurecam/config.toml
-# Optional: LSC_PASSWORD_HASH=... and LSC_LOG=info. Keep this file chmod 600.
+# Optional: LSC_PASSWORD_HASH, camera passwords and alert tokens used as ${NAME}
+# in config.toml, and LSC_LOG. Keep this file chmod 640 or 600.
 EnvironmentFile=-/etc/localsecurecam/env
 
 Restart=always

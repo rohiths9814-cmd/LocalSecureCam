@@ -34,15 +34,22 @@ pub fn storage_ready(cfg: &Config) -> bool {
     }
 }
 
-/// Free space, as a percentage, on the drive holding `path`.
-pub fn free_percent(path: &Path) -> Option<u64> {
+/// Free and total bytes on the drive holding `path`.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a valid NUL-terminated path and `st` is a valid out-pointer.
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 || st.f_blocks == 0 {
         return None;
     }
-    Some((st.f_bavail as u128 * 100 / st.f_blocks as u128) as u64)
+    let frsize = st.f_frsize as u64;
+    Some((st.f_bavail as u64 * frsize, st.f_blocks as u64 * frsize))
+}
+
+/// Free space, as a percentage, on the drive holding `path`.
+pub fn free_percent(path: &Path) -> Option<u64> {
+    let (free, total) = disk_space(path)?;
+    Some((free as u128 * 100 / total as u128) as u64)
 }
 
 /// Every <camera>/<date> folder under the recordings folder, for all cameras
@@ -79,7 +86,7 @@ fn remove(path: &Path) -> bool {
     }
 }
 
-/// Deletes footage older than `keep_days`, then the oldest days (across all
+/// Deletes footage older than `keep_days` (per camera if set), then the oldest days (across all
 /// cameras) until free space is back above `min_free_percent`. Today's
 /// folders are never deleted.
 pub fn cleanup(cfg: &Config) {
@@ -88,10 +95,17 @@ pub fn cleanup(cfg: &Config) {
         return;
     }
     let today = Local::now().date_naive();
-    let cutoff = today - Duration::days(cfg.retention.keep_days);
+    let too_old = |d: &NaiveDate, p: &Path| {
+        let cam = p
+            .parent()
+            .and_then(|c| c.file_name())
+            .and_then(|c| c.to_str())
+            .unwrap_or("");
+        *d < today - Duration::days(cfg.keep_days(cam))
+    };
 
     let mut folders = date_folders(root);
-    folders.retain(|(d, p)| !(*d < cutoff && remove(p)));
+    folders.retain(|(d, p)| !(too_old(d, p) && remove(p)));
 
     folders.retain(|(d, _)| *d != today);
     folders.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));

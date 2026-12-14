@@ -1,11 +1,15 @@
 //! LocalSecureCam: a small CCTV recorder (NVR) for a Raspberry Pi.
 //!
-//!   localsecurecam [--config PATH]   run the recorder and dashboard
-//!   localsecurecam hash-password     make a password hash for the config
+//!   localsecurecam [--config PATH]               run the recorder and dashboard
+//!   localsecurecam hash-password                 make a password hash for the config
+//!   localsecurecam check-config [--config PATH]  check the config and show what it does
+//!   localsecurecam test-alert [CAMERA] [--config PATH]  send a test alert
 
+mod alerts;
 mod auth;
 mod camera;
 mod config;
+mod health;
 mod library;
 mod motion;
 mod storage;
@@ -22,7 +26,9 @@ const DEFAULT_CONFIG: &str = "/etc/localsecurecam/config.toml";
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  localsecurecam [--config PATH]\n  localsecurecam hash-password\n\n\
+        "usage:\n  localsecurecam [--config PATH]\n  localsecurecam hash-password\n  \
+         localsecurecam check-config [--config PATH]\n  \
+         localsecurecam test-alert [CAMERA] [--config PATH]\n\n\
          The config path can also come from LSC_CONFIG (default {DEFAULT_CONFIG})."
     );
     std::process::exit(2);
@@ -48,24 +54,42 @@ fn hash_password_cli() {
     }
 }
 
+enum Cmd {
+    Run,
+    CheckConfig,
+    TestAlert(Option<String>),
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut config_path = std::env::var("LSC_CONFIG")
         .map(PathBuf::from)
         .unwrap_or(DEFAULT_CONFIG.into());
+    let mut cmd = Cmd::Run;
     while let Some(a) = args.next() {
         match a.as_str() {
             "hash-password" => {
                 hash_password_cli();
                 return;
             }
+            "check-config" => cmd = Cmd::CheckConfig,
+            "test-alert" => cmd = Cmd::TestAlert(None),
             "--config" | "-c" => {
                 config_path = args.next().map(PathBuf::from).unwrap_or_else(|| usage())
             }
             "--help" | "-h" => usage(),
+            other if matches!(cmd, Cmd::TestAlert(None)) && !other.starts_with('-') => {
+                cmd = Cmd::TestAlert(Some(other.to_string()))
+            }
             _ => usage(),
         }
     }
+
+    // TLS for alerts uses "ring", which builds quickly on a Pi with no extra
+    // tools. rustls marks it deprecated only because it lacks post-quantum key
+    // exchange, which doesn't matter for sending alerts.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -83,28 +107,131 @@ fn main() {
         }
     };
 
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2) // plenty for a Pi; ffmpeg does the heavy work
         .enable_all()
         .build()
-        .expect("tokio runtime")
-        .block_on(run(cfg));
+        .expect("tokio runtime");
+    match cmd {
+        Cmd::Run => rt.block_on(run(cfg)),
+        Cmd::CheckConfig => check_config(&config_path, &cfg),
+        Cmd::TestAlert(cam) => rt.block_on(test_alert(cfg, cam)),
+    }
+}
+
+fn check_config(path: &std::path::Path, cfg: &Config) {
+    println!("{} is valid.\n", path.display());
+    println!("Dashboard:   http://{}", cfg.listen);
+    let mounted = match &cfg.require_mount {
+        Some(m) if storage::is_mount_point(m) => format!(" (drive at {} is mounted)", m.display()),
+        Some(m) => format!(
+            " (drive at {} is NOT mounted: nothing will record)",
+            m.display()
+        ),
+        None => " (no mount check)".into(),
+    };
+    println!("Recordings:  {}{mounted}", cfg.recordings_dir.display());
+    println!(
+        "Keep:        {} days, and at least {}% free",
+        cfg.retention.keep_days, cfg.retention.min_free_percent
+    );
+    println!("\nCameras:");
+    for c in &cfg.cameras {
+        let motion = if cfg.motion_on(c) {
+            format!("motion {}", cfg.motion_threshold(c))
+        } else {
+            "motion off".into()
+        };
+        let keep = c
+            .keep_days
+            .map(|d| format!(", keep {d} days"))
+            .unwrap_or_default();
+        let start = if c.autostart { "" } else { ", starts stopped" };
+        println!(
+            "  {:<10} {:<16} {}  ({motion}{keep}{start})",
+            c.id,
+            c.display_name(),
+            camera::redact(&c.url)
+        );
+    }
+    let a = &cfg.alerts;
+    let mut services = Vec::new();
+    if a.telegram.is_some() {
+        services.push("Telegram");
+    }
+    if a.ntfy.is_some() {
+        services.push("ntfy");
+    }
+    println!(
+        "\nAlerts:      {}{}",
+        if a.enabled { "on" } else { "off" },
+        if services.is_empty() {
+            String::new()
+        } else {
+            format!(", via {}", services.join(" and "))
+        }
+    );
+    if a.enabled {
+        let hours = if a.motion_hours.trim().is_empty() {
+            "any time".to_string()
+        } else {
+            a.motion_hours.clone()
+        };
+        println!(
+            "             motion: {} ({hours}), offline: {}, drive: {}",
+            if a.on_motion { "yes" } else { "no" },
+            if a.on_camera_offline { "yes" } else { "no" },
+            if a.on_storage { "yes" } else { "no" },
+        );
+    }
+}
+
+async fn test_alert(cfg: Arc<Config>, camera_id: Option<String>) {
+    let alerts = alerts::Alerts::new(cfg.clone());
+    let cam = match camera_id {
+        Some(id) => match cfg.cameras.iter().find(|c| c.id == id) {
+            Some(c) => Some(Camera::new(c.clone())),
+            None => {
+                eprintln!("No camera with id {id:?} in the config.");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    match alerts.test(cam.as_deref()).await {
+        Ok(msg) => println!("{msg}."),
+        Err((_, e)) => {
+            eprintln!("Test alert failed: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 async fn run(cfg: Arc<Config>) {
+    let alerts = alerts::Alerts::new(cfg.clone());
     let app = Arc::new(web::App {
         cameras: cfg.cameras.iter().cloned().map(Camera::new).collect(),
         auth: auth::Auth::new(cfg.auth.clone()),
         cfg: cfg.clone(),
+        alerts: alerts.clone(),
+        started: std::time::Instant::now(),
     });
 
     let mut workers = Vec::new();
     for cam in &app.cameras {
         workers.push(tokio::spawn(camera::run_recorder(cfg.clone(), cam.clone())));
-        workers.push(tokio::spawn(camera::run_motion(cfg.clone(), cam.clone())));
+        workers.push(tokio::spawn(camera::run_motion(
+            cfg.clone(),
+            cam.clone(),
+            alerts.clone(),
+        )));
         if cam.cfg.autostart {
             cam.start();
         }
+    }
+    if cfg.alerts.enabled {
+        tracing::info!("alerts on, via {}", alerts.services().join(" and "));
+        workers.push(tokio::spawn(alerts.clone().watch(app.cameras.clone())));
     }
 
     // Save motion events once they go quiet.

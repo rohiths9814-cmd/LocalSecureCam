@@ -1,11 +1,12 @@
 //! HTTP routes: the dashboard, login, recordings, live view and the JSON API.
 
+use crate::alerts::Alerts;
 use crate::auth::{Auth, COOKIE, Session, tokens_match};
 use crate::camera::Camera;
 use crate::config::Config;
+use crate::health;
 use crate::library::{self, DATE_FMT, parse_date};
 use crate::motion::{self, MotionEvent};
-use crate::storage::{free_percent, storage_ready};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -25,6 +26,8 @@ pub struct App {
     pub cfg: Arc<Config>,
     pub cameras: Vec<Arc<Camera>>,
     pub auth: Auth,
+    pub alerts: Arc<Alerts>,
+    pub started: std::time::Instant,
 }
 
 type Shared = Arc<App>;
@@ -41,6 +44,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/cameras/{id}/recordings/{file}", get(recording_file))
         .route("/api/cameras/{id}/events", get(events))
         .route("/api/cameras/{id}/live/{file}", get(live_file))
+        .route("/api/health", get(health_details))
+        .route("/api/alerts/test", post(test_alert))
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_login));
 
@@ -266,17 +271,64 @@ async fn session_info(Extension(s): Extension<Session>) -> Json<serde_json::Valu
 
 // ===================== health =====================
 
-async fn health(State(app): State<Shared>) -> Json<serde_json::Value> {
-    let cameras: serde_json::Map<String, serde_json::Value> = app
+async fn system_health(app: &Shared) -> health::SystemHealth {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        health::system_health(&app.cfg, &app.cameras, &app.alerts, app.started)
+    })
+    .await
+    .expect("health check")
+}
+
+/// Short, public health check for uptime monitors: 200 when everything is
+/// fine, 503 when a camera or the drive needs attention.
+async fn health(State(app): State<Shared>) -> Response {
+    let h = system_health(&app).await;
+    let cameras: serde_json::Map<String, serde_json::Value> = h
         .cameras
         .iter()
-        .map(|c| (c.id().to_string(), json!(c.status())))
+        .map(|c| (c.id.clone(), json!(c.status)))
         .collect();
-    Json(json!({
-        "diskFreePercent": free_percent(&app.cfg.recordings_dir),
-        "storageReady": storage_ready(&app.cfg),
+    let code = if h.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = json!({
+        "ok": h.ok,
+        "diskFreePercent": h.storage.free_percent,
+        "storageReady": h.storage.ready,
         "cameras": cameras,
-    }))
+    });
+    (code, Json(body)).into_response()
+}
+
+/// Full health details for the dashboard (login required).
+async fn health_details(State(app): State<Shared>) -> Json<health::SystemHealth> {
+    Json(system_health(&app).await)
+}
+
+#[derive(Deserialize)]
+struct TestAlertQuery {
+    camera: Option<String>,
+}
+
+async fn test_alert(
+    State(app): State<Shared>,
+    Query(q): Query<TestAlertQuery>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let cam = match q.camera.as_deref().filter(|c| !c.is_empty()) {
+        Some(id) => Some(camera(&app, id).map_err(IntoResponse::into_response)?),
+        None => None,
+    };
+    match app.alerts.test(cam.as_deref()).await {
+        Ok(msg) => Ok(Json(json!({ "ok": true, "message": msg }))),
+        Err((code, e)) => Err((
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response()),
+    }
 }
 
 // ===================== cameras =====================
@@ -300,7 +352,7 @@ fn camera_info(app: &App, c: &Camera) -> CameraInfo {
         status: c.status(),
         enabled: c.is_wanted(),
         live: c.live_ready(),
-        motion_enabled: app.cfg.motion.enabled,
+        motion_enabled: app.cfg.motion_on(&c.cfg),
         last_motion: c.last_motion(),
     }
 }

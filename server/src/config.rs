@@ -27,6 +27,8 @@ pub struct Config {
     pub motion: MotionConfig,
     #[serde(default)]
     pub auth: AuthConfig,
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -46,11 +48,42 @@ pub struct CameraConfig {
     /// Start recording when the app starts.
     #[serde(default = "yes")]
     pub autostart: bool,
+    /// Set false to leave a camera out without deleting its settings.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Days of footage to keep for this camera (default: retention.keep_days).
+    #[serde(default)]
+    pub keep_days: Option<i64>,
+    /// Turn motion detection off for this camera (default: motion.enabled).
+    #[serde(default)]
+    pub motion: Option<bool>,
+    /// Motion sensitivity for this camera (default: motion.threshold).
+    #[serde(default)]
+    pub motion_threshold: Option<f64>,
+    /// Send motion alerts for this camera (offline alerts are always sent).
+    #[serde(default = "yes")]
+    pub motion_alerts: bool,
 }
 
 impl CameraConfig {
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
+    }
+}
+
+impl Config {
+    pub fn motion_on(&self, cam: &CameraConfig) -> bool {
+        cam.motion.unwrap_or(self.motion.enabled)
+    }
+    pub fn motion_threshold(&self, cam: &CameraConfig) -> f64 {
+        cam.motion_threshold.unwrap_or(self.motion.threshold)
+    }
+    pub fn keep_days(&self, camera_id: &str) -> i64 {
+        self.cameras
+            .iter()
+            .find(|c| c.id == camera_id)
+            .and_then(|c| c.keep_days)
+            .unwrap_or(self.retention.keep_days)
     }
 }
 
@@ -166,6 +199,98 @@ impl Default for AuthConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AlertsConfig {
+    pub enabled: bool,
+    /// Alert when motion starts.
+    pub on_motion: bool,
+    /// Alert when a camera that should be recording can't be reached.
+    pub on_camera_offline: bool,
+    /// Alert when the drive is missing or nearly full.
+    pub on_storage: bool,
+    /// Only send motion alerts in these hours, e.g. "22:00-06:00". Empty means any time.
+    pub motion_hours: String,
+    /// At most one motion alert per camera in this many minutes.
+    pub motion_cooldown_minutes: u64,
+    /// A camera counts as offline after this many minutes without recording.
+    pub offline_after_minutes: u64,
+    /// Alert when free space falls below this percentage.
+    pub low_disk_percent: u64,
+    /// Attach a picture from the camera.
+    pub snapshot: bool,
+    pub telegram: Option<TelegramConfig>,
+    pub ntfy: Option<NtfyConfig>,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            on_motion: true,
+            on_camera_offline: true,
+            on_storage: true,
+            motion_hours: String::new(),
+            motion_cooldown_minutes: 10,
+            offline_after_minutes: 2,
+            low_disk_percent: 10,
+            snapshot: true,
+            telegram: None,
+            ntfy: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramConfig {
+    /// From @BotFather. Best kept in the env file: bot_token = "${TELEGRAM_BOT_TOKEN}".
+    pub bot_token: String,
+    pub chat_id: String,
+    /// Only needed for a self-hosted Bot API server.
+    #[serde(default = "telegram_api")]
+    pub api_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtfyConfig {
+    /// Full topic URL, e.g. "https://ntfy.sh/a-long-random-topic-name".
+    pub url: String,
+    /// Access token, for a protected topic or your own ntfy server.
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+fn telegram_api() -> String {
+    "https://api.telegram.org".into()
+}
+
+/// A daily window like "22:00-06:00" (may cross midnight).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hours {
+    pub from: chrono::NaiveTime,
+    pub to: chrono::NaiveTime,
+}
+
+impl Hours {
+    pub fn parse(s: &str) -> Option<Hours> {
+        let (a, b) = s.trim().split_once('-')?;
+        let t = |x: &str| chrono::NaiveTime::parse_from_str(x.trim(), "%H:%M").ok();
+        Some(Hours {
+            from: t(a)?,
+            to: t(b)?,
+        })
+    }
+    pub fn contains(&self, t: chrono::NaiveTime) -> bool {
+        if self.from <= self.to {
+            t >= self.from && t < self.to
+        } else {
+            t >= self.from || t < self.to
+        }
+    }
+}
+
 fn default_listen() -> String {
     "0.0.0.0:8080".into()
 }
@@ -180,10 +305,56 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("can't read config {}: {e}", path.display()))?;
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(&text).map_err(|e| format!("bad config {}: {e}", path.display()))?;
+        cfg.warn_about_plain_secrets(path);
+        cfg.expand_env(&|name| std::env::var(name).ok())?;
+        cfg.cameras.retain(|c| c.enabled);
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Replaces `${NAME}` in camera URLs and alert settings with environment
+    /// variables, so passwords and tokens can live in the env file instead of
+    /// the config.
+    fn expand_env(&mut self, lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+        for c in &mut self.cameras {
+            c.url = expand(&c.url, lookup)?;
+            if let Some(u) = &c.motion_url {
+                c.motion_url = Some(expand(u, lookup)?);
+            }
+        }
+        if let Some(t) = &mut self.alerts.telegram {
+            t.bot_token = expand(&t.bot_token, lookup)?;
+            t.chat_id = expand(&t.chat_id, lookup)?;
+        }
+        if let Some(n) = &mut self.alerts.ntfy {
+            n.url = expand(&n.url, lookup)?;
+            if let Some(tok) = &n.token {
+                n.token = Some(expand(tok, lookup)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Warns when a camera password is written straight into a config file
+    /// that other users on the Pi can read.
+    fn warn_about_plain_secrets(&self, path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let readable = std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o004 != 0);
+        let plain = |u: &str| has_password(u) && !u.contains("${");
+        let any = self
+            .cameras
+            .iter()
+            .any(|c| plain(&c.url) || c.motion_url.as_deref().is_some_and(plain));
+        if readable && any {
+            tracing::warn!(
+                "{} has a camera password in it and any user on this machine can read it. \
+                 Move it to the env file (see README) or run: sudo chmod 640 {}",
+                path.display(),
+                path.display()
+            );
+        }
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -208,6 +379,44 @@ impl Config {
         if !(0.0..=1.0).contains(&self.motion.threshold) {
             return Err("motion.threshold must be between 0 and 1".into());
         }
+        for c in &self.cameras {
+            if c.motion_threshold
+                .is_some_and(|t| !(0.0..=1.0).contains(&t))
+            {
+                return Err(format!(
+                    "camera {}: motion_threshold must be between 0 and 1",
+                    c.id
+                ));
+            }
+            if c.keep_days.is_some_and(|d| d < 1) {
+                return Err(format!("camera {}: keep_days must be at least 1", c.id));
+            }
+        }
+        if self.retention.keep_days < 1 {
+            return Err("retention.keep_days must be at least 1".into());
+        }
+        let a = &self.alerts;
+        if !a.motion_hours.trim().is_empty() && Hours::parse(&a.motion_hours).is_none() {
+            return Err(format!(
+                "alerts.motion_hours {:?} should look like \"22:00-06:00\"",
+                a.motion_hours
+            ));
+        }
+        if let Some(n) = &a.ntfy
+            && !(n.url.starts_with("https://") || n.url.starts_with("http://"))
+        {
+            return Err("alerts.ntfy.url must start with https://".into());
+        }
+        if let Some(t) = &a.telegram
+            && (t.bot_token.trim().is_empty() || t.chat_id.trim().is_empty())
+        {
+            return Err("alerts.telegram needs both bot_token and chat_id".into());
+        }
+        if a.enabled && a.telegram.is_none() && a.ntfy.is_none() {
+            return Err(
+                "alerts are enabled but neither [alerts.telegram] nor [alerts.ntfy] is set".into(),
+            );
+        }
         Ok(())
     }
 }
@@ -219,4 +428,91 @@ pub fn is_safe_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Replaces each `${NAME}` with the variable's value. A missing variable is
+/// an error, so a typo doesn't silently leave a camera without its password.
+fn expand(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| format!("unclosed ${{ in config value starting {:?}", &rest[i..]))?;
+        let name = &after[..end];
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!("bad variable name ${{{name}}} in config"));
+        }
+        let val = lookup(name).ok_or_else(|| {
+            format!("config uses ${{{name}}} but that environment variable isn't set (check the env file)")
+        })?;
+        out.push_str(&val);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// True for a URL like rtsp://user:pass@host.
+pub fn has_password(url: &str) -> bool {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .and_then(|auth| auth.rsplit_once('@'))
+        .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(name: &str) -> Option<String> {
+        match name {
+            "CAM_PASS" => Some("s3cr3t".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn expands_variables() {
+        assert_eq!(
+            expand("rtsp://admin:${CAM_PASS}@10.0.0.2/", &env).unwrap(),
+            "rtsp://admin:s3cr3t@10.0.0.2/"
+        );
+        assert_eq!(expand("no vars $HOME", &env).unwrap(), "no vars $HOME");
+        assert!(expand("${MISSING}", &env).unwrap_err().contains("MISSING"));
+        assert!(expand("${CAM_PASS", &env).is_err());
+        assert!(expand("${A-B}", &env).is_err());
+    }
+
+    #[test]
+    fn hours_cross_midnight() {
+        let h = Hours::parse("22:00-06:00").unwrap();
+        let t = |s| chrono::NaiveTime::parse_from_str(s, "%H:%M").unwrap();
+        assert!(h.contains(t("23:30")));
+        assert!(h.contains(t("05:59")));
+        assert!(!h.contains(t("06:00")));
+        assert!(!h.contains(t("12:00")));
+        let day = Hours::parse("09:00-17:30").unwrap();
+        assert!(day.contains(t("12:00")));
+        assert!(!day.contains(t("18:00")));
+        assert!(Hours::parse("9pm-6am").is_none());
+    }
+
+    #[test]
+    fn detects_passwords() {
+        assert!(has_password("rtsp://admin:x@10.0.0.2:554/"));
+        assert!(!has_password("rtsp://10.0.0.2:554/"));
+        assert!(!has_password("rtsp://10.0.0.2/path@x"));
+    }
+
+    #[test]
+    fn example_config_is_valid() {
+        let text = include_str!("../config.example.toml");
+        let mut cfg: Config = toml::from_str(text).unwrap();
+        cfg.expand_env(&|_| Some("x".into())).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.cameras.len(), 2);
+    }
 }

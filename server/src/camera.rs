@@ -2,6 +2,7 @@
 //! and a second runs the motion detector. Each task owns its ffmpeg process,
 //! so start, stop, stall and restart handling can't race each other.
 
+use crate::alerts::Alerts;
 use crate::config::{CameraConfig, Config};
 use crate::motion::{self, MotionEvent, Tracker};
 use crate::storage::storage_ready;
@@ -9,6 +10,7 @@ use chrono::{Duration as ChronoDuration, Local, NaiveDateTime};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -34,6 +36,15 @@ pub struct Camera {
     wanted: watch::Sender<bool>,
     tracker: Mutex<Tracker>,
     last_motion: Mutex<Option<NaiveDateTime>>,
+    /// When the status last changed (monotonic, and wall clock for display).
+    status_since: Mutex<(Instant, NaiveDateTime)>,
+    /// Since when the camera has been wanted but not recording (None while
+    /// recording or stopped). Used for offline alerts and the health page.
+    down_since: Mutex<Option<(Instant, NaiveDateTime)>>,
+    /// Times ffmpeg exited or stalled and had to be restarted.
+    restarts: AtomicU64,
+    /// Last error ffmpeg reported, with passwords hidden.
+    last_error: Mutex<Option<(NaiveDateTime, String)>>,
 }
 
 impl Camera {
@@ -46,6 +57,10 @@ impl Camera {
             wanted,
             tracker: Mutex::new(Tracker::default()),
             last_motion: Mutex::new(None),
+            status_since: Mutex::new((Instant::now(), now())),
+            down_since: Mutex::new(None),
+            restarts: AtomicU64::new(0),
+            last_error: Mutex::new(None),
         })
     }
 
@@ -56,7 +71,39 @@ impl Camera {
         *self.status.lock().unwrap()
     }
     fn set_status(&self, s: Status) {
-        *self.status.lock().unwrap() = s;
+        let mut cur = self.status.lock().unwrap();
+        if *cur != s {
+            *cur = s;
+            *self.status_since.lock().unwrap() = (Instant::now(), now());
+            let mut down = self.down_since.lock().unwrap();
+            match s {
+                Status::Recording | Status::Stopped => *down = None,
+                _ => {
+                    down.get_or_insert((Instant::now(), now()));
+                }
+            }
+        }
+    }
+    /// How long the camera has been unable to record, if it is.
+    pub fn down_for(&self) -> Option<(Duration, NaiveDateTime)> {
+        self.down_since
+            .lock()
+            .unwrap()
+            .map(|(i, t)| (i.elapsed(), t))
+    }
+    /// How long the camera has had its current status, and since when.
+    pub fn status_age(&self) -> (Duration, NaiveDateTime) {
+        let (i, t) = *self.status_since.lock().unwrap();
+        (i.elapsed(), t)
+    }
+    pub fn restarts(&self) -> u64 {
+        self.restarts.load(Ordering::Relaxed)
+    }
+    pub fn last_error(&self) -> Option<(NaiveDateTime, String)> {
+        self.last_error.lock().unwrap().clone()
+    }
+    fn note_error(&self, line: &str) {
+        *self.last_error.lock().unwrap() = Some((now(), line.chars().take(300).collect()));
     }
     pub fn live_ready(&self) -> bool {
         *self.live_ready.lock().unwrap()
@@ -172,7 +219,7 @@ fn is_progress_line(line: &str) -> bool {
     })
 }
 
-fn input_args(url: &str) -> Vec<String> {
+pub fn input_args(url: &str) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     if url.starts_with("rtsp://") || url.starts_with("rtsps://") {
         a.extend(["-rtsp_transport", "tcp"].map(String::from));
@@ -183,8 +230,31 @@ fn input_args(url: &str) -> Vec<String> {
     a
 }
 
+/// Hides the user and password in every URL inside a line of text (ffmpeg
+/// prints the input URL in some error messages).
+pub fn redact_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let host_end = tail
+            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"')
+            .unwrap_or(tail.len());
+        match tail[..host_end].rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                rest = &tail[at..];
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Hides any password in an RTSP URL before it goes to the log.
-fn redact(url: &str) -> String {
+pub fn redact(url: &str) -> String {
     match (url.find("://"), url.rfind('@')) {
         (Some(s), Some(at)) if at > s => format!("{}://***@{}", &url[..s], &url[at + 1..]),
         _ => url.to_string(),
@@ -192,7 +262,7 @@ fn redact(url: &str) -> String {
 }
 
 /// Local time to the whole second (matches the clip file names).
-fn now() -> NaiveDateTime {
+pub fn now() -> NaiveDateTime {
     use chrono::Timelike;
     let t = Local::now().naive_local();
     t.with_nanosecond(0).unwrap_or(t)
@@ -405,10 +475,12 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
                     *cam2.live_ready.lock().unwrap() = cam2.is_wanted();
                 }
             });
-            let (hb2, id2) = (hb.clone(), id.clone());
+            let (hb2, cam3) = (hb.clone(), cam.clone());
             read_lines(child.stderr.take().unwrap(), move |line| {
                 hb2.beat();
-                tracing::warn!("[{id2}] ffmpeg: {line}");
+                let line = redact_line(line);
+                tracing::warn!("[{}] ffmpeg: {line}", cam3.id());
+                cam3.note_error(&line);
             });
         }
         *cam.live_ready.lock().unwrap() = false;
@@ -436,6 +508,7 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
 
         match ended {
             Ended::Exited => {
+                cam.restarts.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     "[{id}] ffmpeg exited, reconnecting in {}s",
                     reconnect.as_secs()
@@ -444,6 +517,8 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
                 sleep_unless_stopped(reconnect, &mut rx).await;
             }
             Ended::Stalled => {
+                cam.restarts.fetch_add(1, Ordering::Relaxed);
+                cam.note_error("stopped receiving video; restarted");
                 tracing::warn!("[{id}] ffmpeg stalled, restarting");
                 cam.set_status(Status::Reconnecting);
                 terminate(&mut child).await;
@@ -488,7 +563,7 @@ fn motion_command(cfg: &Config, cam: &CameraConfig) -> Command {
     ]);
     let filter = format!(
         "scale=320:-2,select='gt(scene,{:.4})',metadata=print:file=-:direct=1",
-        cfg.motion.threshold
+        cfg.motion_threshold(cam)
     );
     args.extend(["-vf".into(), filter, "-f".into(), "null".into(), "-".into()]);
 
@@ -501,8 +576,8 @@ fn motion_command(cfg: &Config, cam: &CameraConfig) -> Command {
     cmd
 }
 
-pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>) {
-    if !cfg.motion.enabled {
+pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>) {
+    if !cfg.motion_on(&cam.cfg) {
         return;
     }
     let id = cam.id().to_string();
@@ -525,20 +600,28 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>) {
         };
         tracing::info!(
             "[{id}] motion detection on (threshold {})",
-            cfg.motion.threshold
+            cfg.motion_threshold(&cam.cfg)
         );
 
         let hb = Heartbeat::new();
         {
             let (hb1, cam2, root) = (hb.clone(), cam.clone(), cfg.recordings_dir.clone());
+            let alerts = alerts.clone();
             read_lines(child.stdout.take().unwrap(), move |line| {
                 hb1.beat();
                 if let Some(score) = motion::parse_score(line) {
                     let at = now();
                     *cam2.last_motion.lock().unwrap() = Some(at);
-                    let finished = cam2.tracker.lock().unwrap().hit(at, score, gap);
+                    let (finished, started) = {
+                        let mut t = cam2.tracker.lock().unwrap();
+                        let continuing = t.ongoing().is_some_and(|ev| at - ev.end <= gap);
+                        (t.hit(at, score, gap), !continuing)
+                    };
                     if let Some(ev) = finished {
                         save_event(&root, cam2.id(), &ev);
+                    }
+                    if started {
+                        alerts.motion(&cam2, at, score);
                     }
                 }
             });
@@ -546,7 +629,7 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>) {
             read_lines(child.stderr.take().unwrap(), move |line| {
                 hb2.beat();
                 if !is_progress_line(line) {
-                    tracing::warn!("[{id2}] motion ffmpeg: {line}");
+                    tracing::warn!("[{id2}] motion ffmpeg: {}", redact_line(line));
                 }
             });
         }
@@ -583,6 +666,15 @@ mod tests {
             "rtsp://***@10.0.0.2:554/s1"
         );
         assert_eq!(redact("rtsp://10.0.0.2:554/"), "rtsp://10.0.0.2:554/");
+        assert_eq!(
+            redact_line("Error opening input file rtsp://admin:p@ss@10.0.0.2:554/s1."),
+            "Error opening input file rtsp://***@10.0.0.2:554/s1."
+        );
+        assert_eq!(
+            redact_line("a rtsp://u:p@h/x and rtsp://h2/y"),
+            "a rtsp://***@h/x and rtsp://h2/y"
+        );
+        assert_eq!(redact_line("no url here"), "no url here");
     }
 
     #[test]

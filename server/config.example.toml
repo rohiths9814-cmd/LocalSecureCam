@@ -1,4 +1,8 @@
 # LocalSecureCam settings. Copy to /etc/localsecurecam/config.toml and edit.
+# Check it with:  localsecurecam check-config --config /etc/localsecurecam/config.toml
+#
+# Passwords and tokens don't need to be in this file: write ${NAME} and put
+# NAME=value in /etc/localsecurecam/env instead (see README).
 
 # Address and port for the dashboard. 0.0.0.0 means "any network interface".
 listen = "0.0.0.0:8080"
@@ -44,12 +48,43 @@ max_failed_logins = 5
 lockout_minutes = 15
 secure_cookies = false    # set true if you serve the dashboard over HTTPS
 
+[alerts]
+# Push alerts to your phone through Telegram and/or ntfy (see README to set up).
+# Try it with:  localsecurecam test-alert camera1
+enabled = false
+on_motion = true
+on_camera_offline = true
+on_storage = true            # drive missing or nearly full
+motion_hours = ""            # e.g. "22:00-06:00" for night only; empty = any time
+motion_cooldown_minutes = 10 # at most one motion alert per camera in this time
+offline_after_minutes = 2
+low_disk_percent = 10
+snapshot = true              # attach a picture
+
+# [alerts.telegram]
+# bot_token = "${TELEGRAM_BOT_TOKEN}"
+# chat_id = "123456789"
+
+# [alerts.ntfy]
+# url = "https://ntfy.sh/pick-a-long-random-topic-name"
+# token = "${NTFY_TOKEN}"    # only for a protected topic
+
+# One [[cameras]] block per camera. Only id and url are required.
 [[cameras]]
 id = "camera1"
 name = "Camera 1"
 url = "rtsp://192.168.31.196:554/"
+# With a camera password, keep it in the env file:
+# url = "rtsp://admin:${CAMERA1_PASSWORD}@192.168.31.196:554/"
 # A low-resolution sub-stream makes motion detection cheaper, if the camera has one:
 # motion_url = "rtsp://192.168.31.196:554/stream2"
+# Optional, per camera:
+# keep_days = 14             # keep this camera's footage longer (default: retention.keep_days)
+# motion = false             # no motion detection on this camera
+# motion_threshold = 0.05    # less sensitive than the default
+# motion_alerts = false      # still mark motion, but don't send alerts
+# autostart = false          # don't start recording when the app starts
+# enabled = false            # ignore this camera without deleting its settings
 
 [[cameras]]
 id = "camera2"
