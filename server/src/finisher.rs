@@ -299,6 +299,31 @@ async fn make_thumbnail(ffmpeg: &Path, clip: &Path) -> Result<(), String> {
 
 // ===================== backup =====================
 
+/// Is any part of this clip inside `backup.hours`? A clip that starts at
+/// 17:58 and runs to 18:03 counts, so the start of the window isn't lost.
+fn in_backup_hours(cfg: &Config, name: &str) -> bool {
+    let Some(hours) = crate::config::Hours::parse(&cfg.backup.hours) else {
+        return true; // empty means any time
+    };
+    let Some(start) = segment_start(name) else {
+        return true;
+    };
+    let len = cfg.recording.segment_seconds.max(1) as i64;
+    let end = start + ChronoDuration::seconds(len - 1);
+    if hours.contains(start.time()) || hours.contains(end.time()) {
+        return true;
+    }
+    // A window shorter than one clip can fall entirely inside it.
+    let mut t = start;
+    while t <= end {
+        if hours.contains(t.time()) {
+            return true;
+        }
+        t += ChronoDuration::minutes(1);
+    }
+    false
+}
+
 #[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupStatus {
@@ -435,6 +460,9 @@ impl Finisher {
             .get(&path)
             .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
         {
+            return;
+        }
+        if !cam.cfg.backup || !in_backup_hours(&self.cfg, name) {
             return;
         }
         if self.cfg.backup.motion_only && !self.had_motion(cam, folder, name, day) {
@@ -609,6 +637,25 @@ fn closed_clips(folder: &Path) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_hours_pick_night_clips() {
+        let text = include_str!("../config.example.toml");
+        let mut cfg: Config = toml::from_str(text).unwrap();
+        cfg.recording.segment_seconds = 300;
+        // Empty: every clip.
+        assert!(in_backup_hours(&cfg, "2026-12-14_12-00-00.mp4"));
+        cfg.backup.hours = "18:00-06:00".into();
+        assert!(!in_backup_hours(&cfg, "2026-12-14_12-00-00.mp4"));
+        assert!(!in_backup_hours(&cfg, "2026-12-14_17-50-00.mp4"));
+        assert!(in_backup_hours(&cfg, "2026-12-14_17-58-00.mp4")); // runs into 18:00
+        assert!(in_backup_hours(&cfg, "2026-12-14_23-30-00.mp4"));
+        assert!(in_backup_hours(&cfg, "2026-12-15_05-55-00.mp4"));
+        assert!(!in_backup_hours(&cfg, "2026-12-15_06-00-00.mp4"));
+        // A window shorter than a clip.
+        cfg.backup.hours = "12:01-12:02".into();
+        assert!(in_backup_hours(&cfg, "2026-12-14_12-00-00.mp4"));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("lsc-fin-{name}-{}", std::process::id()));

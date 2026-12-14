@@ -212,7 +212,10 @@ Clips can be copied as they finish to Google Drive (or anything [rclone](https:/
    motion_only = true       # false copies every clip (a lot of upload)
    bandwidth_limit = "1M"   # keep some upload speed for everything else
    remote_keep_days = 30
+   hours = "18:00-06:00"    # only clips from these hours; leave out for any time
    ```
+
+   To leave a camera out of the backup, add `backup = false` to its `[[cameras]]` block.
 
 Uploads run one at a time; a failed upload is tried again 10 minutes later, and the last error shows on the Health panel. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.
 

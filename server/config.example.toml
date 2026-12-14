@@ -92,6 +92,7 @@ remote = "gdrive:LocalSecureCam"
 motion_only = true        # only clips that had motion; false = every clip
 bandwidth_limit = ""      # e.g. "1M" to cap uploads at 1 MB/s; empty = no limit
 remote_keep_days = 30     # delete backups older than this from the remote (0 = keep)
+hours = ""                # e.g. "18:00-06:00" to copy only night clips; empty = any time
 
 # One [[cameras]] block per camera. Only id and url are required.
 [[cameras]]
@@ -110,6 +111,7 @@ url = "rtsp://192.168.31.196:554/"
 # autostart = false          # don't start recording when the app starts
 # record_hours = "18:00-08:00"  # only record in these hours (replaces autostart)
 # audio = true               # record sound too, if the camera has a microphone
+# backup = false             # don't copy this camera's clips to the backup
 # enabled = false            # ignore this camera without deleting its settings
 
 [[cameras]]

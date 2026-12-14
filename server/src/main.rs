@@ -207,15 +207,29 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
     let b = &cfg.backup;
     if b.enabled {
         println!(
-            "Backup:      to {} ({}, remote kept {} days)",
+            "Backup:      to {} ({}, {}, remote kept {} days)",
             b.remote,
             if b.motion_only {
                 "clips with motion"
             } else {
                 "every clip"
             },
+            if b.hours.trim().is_empty() {
+                "any time".to_string()
+            } else {
+                b.hours.clone()
+            },
             b.remote_keep_days
         );
+        let skipped: Vec<&str> = cfg
+            .cameras
+            .iter()
+            .filter(|c| c.enabled && !c.backup)
+            .map(|c| c.id.as_str())
+            .collect();
+        if !skipped.is_empty() {
+            println!("             not backed up: {}", skipped.join(", "));
+        }
         if !b.rclone.is_file() {
             println!(
                 "             rclone isn't at {}: install it first",
