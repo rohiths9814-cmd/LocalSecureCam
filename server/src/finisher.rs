@@ -297,6 +297,96 @@ pub fn check_clip(path: &Path) -> (ClipState, Option<String>) {
     }
 }
 
+// ===================== seekable clips =====================
+
+/// Is this MP4 written in fragments (a top-level `moof` box)? Reads only
+/// box headers, so it is cheap.
+pub fn is_fragmented(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut pos = 0u64;
+    for _ in 0..16 {
+        let mut h = [0u8; 16];
+        if pos + 8 > len
+            || f.seek(SeekFrom::Start(pos)).is_err()
+            || f.read_exact(&mut h[..8]).is_err()
+        {
+            return false;
+        }
+        let mut size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
+        let kind = &h[4..8];
+        if kind == b"moof" || kind == b"mfra" {
+            return true;
+        }
+        if size == 1 {
+            if f.read_exact(&mut h[8..16]).is_err() {
+                return false;
+            }
+            size = u64::from_be_bytes(h[8..16].try_into().unwrap());
+        }
+        if size < 8 {
+            return false; // size 0 means "to the end"; nothing after it
+        }
+        pos += size;
+    }
+    false
+}
+
+/// Rewrites a fragmented clip as a normal MP4 with its index at the front,
+/// copying the video and sound as they are. Keeps the original on failure.
+async fn make_seekable(ffmpeg: &Path, clip: &Path) -> Result<(), String> {
+    let mut tmp = clip.as_os_str().to_owned();
+    tmp.push(".remux.tmp");
+    let tmp = PathBuf::from(tmp);
+    let modified = std::fs::metadata(clip).and_then(|m| m.modified()).ok();
+    let child = Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(clip)
+        .args([
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            "-y",
+        ])
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let res = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+        .await
+        .map_err(|_| "timed out".to_string());
+    let ok = matches!(&res, Ok(Ok(o)) if o.status.success())
+        && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0);
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(match res {
+            Ok(Ok(o)) => String::from_utf8_lossy(&o.stderr)
+                .lines()
+                .last()
+                .unwrap_or("ffmpeg failed")
+                .to_string(),
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => e,
+        });
+    }
+    // Keep the clip's time, so it still looks finished to the scan.
+    if let (Some(t), Ok(f)) = (modified, std::fs::File::options().write(true).open(&tmp)) {
+        let _ = f.set_modified(t);
+    }
+    std::fs::rename(&tmp, clip).map_err(|e| e.to_string())
+}
+
 // ===================== thumbnails =====================
 
 pub fn thumb_path(clip: &Path) -> PathBuf {
@@ -474,7 +564,7 @@ impl Finisher {
     /// Every 20 seconds, finishes the clips ffmpeg has closed.
     pub async fn run(self: Arc<Self>, cameras: Vec<Arc<Camera>>) {
         let c = &self.cfg.recording;
-        if !c.thumbnails && !c.hash_chain && !self.cfg.backup.enabled {
+        if !c.thumbnails && !c.hash_chain && !c.seekable_clips && !self.cfg.backup.enabled {
             return;
         }
         let mut tick = tokio::time::interval(Duration::from_secs(20));
@@ -507,6 +597,15 @@ impl Finisher {
             let backed_up = backed_up_in(&folder);
             for name in clips {
                 let path = folder.join(&name);
+                // Before hashing, since it changes the file. A clip that is
+                // already in the hash chain is left as it is.
+                if self.cfg.recording.seekable_clips
+                    && !(self.cfg.recording.hash_chain && hashed.contains(&name))
+                    && is_fragmented(&path)
+                    && let Err(e) = make_seekable(&self.cfg.ffmpeg, &path).await
+                {
+                    tracing::warn!("[{}] couldn't make {name} seekable: {e}", cam.id());
+                }
                 if self.cfg.recording.hash_chain && !hashed.contains(&name) {
                     let (f, n, id) = (folder.clone(), name.clone(), cam.id().to_string());
                     match tokio::task::spawn_blocking(move || append_chain(&f, &id, &n)).await {
@@ -832,6 +931,37 @@ mod tests {
         assert_eq!(state("2026-12-14_10-05-00.mp4"), ClipState::Missing);
         assert!(r.chain_intact);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn spots_fragmented_mp4() {
+        let bx = |kind: &[u8], body: usize| {
+            let mut v = ((8 + body) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(kind);
+            v.extend(std::iter::repeat_n(0u8, body));
+            v
+        };
+        let frag = tmp("frag.mp4");
+        let plain = tmp("plain.mp4");
+        std::fs::write(
+            &frag,
+            [
+                bx(b"ftyp", 16),
+                bx(b"moov", 40),
+                bx(b"moof", 20),
+                bx(b"mdat", 100),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        std::fs::write(
+            &plain,
+            [bx(b"ftyp", 16), bx(b"moov", 40), bx(b"mdat", 100)].concat(),
+        )
+        .unwrap();
+        assert!(is_fragmented(&frag));
+        assert!(!is_fragmented(&plain));
+        assert!(!is_fragmented(&tmp("missing.mp4")));
     }
 
     #[test]

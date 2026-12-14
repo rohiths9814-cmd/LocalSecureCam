@@ -1,6 +1,9 @@
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:gal/gal.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../api.dart';
 import '../theme.dart';
@@ -31,6 +34,9 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
   String? _date;
   List<Clip> _clips = [];
   Clip? _playing;
+
+  /// Clips being saved to the phone, with progress from 0 to 1.
+  final Map<String, double> _saving = {};
   _Filter _filter = _Filter.all;
   String? _message = 'Loading…';
 
@@ -103,6 +109,44 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
     } catch (e) {
       messenger.showSnackBar(
           SnackBar(content: Text("Couldn't delete the clip: $e")));
+    }
+  }
+
+  Future<void> _saveClip(Clip c) async {
+    if (_saving.containsKey(c.file)) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final when = '${hhmm(c.start)} – ${hhmm(c.end)}';
+    if (!await Gal.hasPermission(toAlbum: true) &&
+        !await Gal.requestPermission(toAlbum: true)) {
+      messenger.showSnackBar(const SnackBar(
+          content: Text(
+              'Allow the app to save to your gallery in your phone settings.')));
+      return;
+    }
+    setState(() => _saving[c.file] = 0);
+    final tmp = File('${(await getTemporaryDirectory()).path}/'
+        '${widget.camera.id}_${c.file}');
+    try {
+      await widget.api.downloadClip(widget.camera.id, c.file, tmp,
+          onProgress: (p) {
+        if (mounted) setState(() => _saving[c.file] = p);
+      });
+      await Gal.putVideo(tmp.path, album: 'LocalSecureCam');
+      messenger.showSnackBar(SnackBar(
+        content: Text('Saved the $when clip to your gallery.'),
+        action: const SnackBarAction(label: 'Open', onPressed: Gal.open),
+      ));
+    } on GalException catch (e) {
+      messenger.showSnackBar(SnackBar(
+          content: Text(e.type == GalExceptionType.notEnoughSpace
+              ? 'Your phone is out of space.'
+              : "Couldn't save the clip to your gallery.")));
+    } catch (e) {
+      messenger
+          .showSnackBar(SnackBar(content: Text("Couldn't download it: $e")));
+    } finally {
+      if (await tmp.exists()) await tmp.delete();
+      if (mounted) setState(() => _saving.remove(c.file));
     }
   }
 
@@ -208,6 +252,28 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
                   ],
                 ),
               ),
+              if (_saving.containsKey(c.file))
+                SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: Center(
+                    child: SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.5,
+                        value: _saving[c.file]! > 0 ? _saving[c.file] : null,
+                      ),
+                    ),
+                  ),
+                )
+              else
+                IconButton(
+                  icon: const Icon(Icons.download_rounded,
+                      color: AppColors.accent),
+                  tooltip: 'Save to phone',
+                  onPressed: () => _saveClip(c),
+                ),
               IconButton(
                 icon: const Icon(Icons.delete_outline_rounded,
                     color: AppColors.muted),

@@ -26,6 +26,7 @@ The server is written in Rust (`server/`) and uses `ffmpeg` for all video work. 
 - With `require_mount` set, nothing is recorded unless that path is a mounted drive, so an unplugged pendrive can't fill the SD card. The camera shows `NO_STORAGE` instead.
 - Cleanup runs every `cleanup_interval_minutes`: day folders older than `keep_days` are deleted, then the oldest days until free space is above `min_free_percent`. Today's folder is never deleted.
 - Motion detection runs a second, light `ffmpeg` per camera that looks at keyframes only and logs scene changes to `events.jsonl` in each day folder.
+- When a clip is finished, the app rewrites it as a normal MP4 (copying the video, no re-encoding) so phones can jump to any point in it. Clips are recorded in fragments so a power cut can't spoil them, but some players, including Android's, can't seek in those. Turn this off with `seekable_clips = false` under `[recording]`.
 - When a clip is finished, the app makes its thumbnail (`<clip>.mp4.jpg`), adds its SHA-256 to the day's `hashes.log`, and queues it for backup if that's on.
 
 ## Install on the Raspberry Pi
@@ -270,7 +271,7 @@ What it protects, honestly: with the key file on the SD card, someone who takes 
 
 ## Phone app
 
-`app/` has a Flutter app for Android (it should also build for iPhone) with live view, recordings with thumbnails, the health summary and the motion alerts on/paused switch. It signs in with the same username and password as the dashboard. See `app/README.md` to build it.
+`app/` has a Flutter app for Android (it should also build for iPhone) with live view, recordings with thumbnails (save any clip to the phone's gallery with the download button), the health summary and the motion alerts on/paused switch. It signs in with the same username and password as the dashboard. See `app/README.md` to build it.
 
 ## Settings worth knowing
 

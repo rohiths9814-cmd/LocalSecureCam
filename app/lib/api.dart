@@ -2,6 +2,7 @@
 // cookie and CSRF token the web dashboard uses.
 
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
@@ -226,6 +227,36 @@ class Api {
   Uri liveUri(String id) => uri('${_cam(id)}/live/index.m3u8');
   Uri clipUri(String id, String file) =>
       uri('${_cam(id)}/recordings/${Uri.encodeComponent(file)}');
+
+  /// Downloads a clip into [dest], reporting progress from 0 to 1.
+  Future<void> downloadClip(String id, String file, File dest,
+      {void Function(double)? onProgress}) async {
+    final req = http.Request('GET', clipUri(id, file))
+      ..headers.addAll(mediaHeaders);
+    final res = await _client.send(req).timeout(const Duration(seconds: 20));
+    if (res.statusCode != 200) {
+      await res.stream.drain<void>();
+      throw ApiException(res.statusCode,
+          res.statusCode == 401 ? 'Please log in again.' : 'Download failed.');
+    }
+    final total = res.contentLength ?? 0;
+    var got = 0;
+    final sink = dest.openWrite();
+    try {
+      await for (final chunk
+          in res.stream.timeout(const Duration(seconds: 30))) {
+        sink.add(chunk);
+        got += chunk.length;
+        if (total > 0) onProgress?.call(got / total);
+      }
+    } finally {
+      await sink.close();
+    }
+    if (total > 0 && got != total) {
+      throw ApiException(500, 'The download stopped early.');
+    }
+  }
+
   Uri thumbUri(String id, String file) =>
       uri('${_cam(id)}/thumbs/${Uri.encodeComponent(file)}');
 
