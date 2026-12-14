@@ -374,6 +374,27 @@ fn in_backup_hours(cfg: &Config, name: &str) -> bool {
     false
 }
 
+/// Where one clip stands with the off-site backup.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum BackupState {
+    /// Copied to the remote.
+    Done,
+    /// In the queue to be copied.
+    Waiting,
+    /// The last try failed; it's tried again later.
+    Failed,
+}
+
+/// Names of the clips in a day folder that were copied to the remote.
+pub fn backed_up_in(folder: &Path) -> HashSet<String> {
+    std::fs::read_to_string(folder.join(BACKUP_DONE))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
 #[derive(Debug, Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupStatus {
@@ -429,6 +450,21 @@ impl Finisher {
         f
     }
 
+    /// `done` is [`backed_up_in`] for the clip's folder. None means the clip
+    /// isn't meant to be backed up (or backup is off).
+    pub fn backup_state(&self, path: &Path, done: &HashSet<String>) -> Option<BackupState> {
+        let name = path.file_name()?.to_str()?;
+        if done.contains(name) {
+            Some(BackupState::Done)
+        } else if self.queued.lock().unwrap().contains(path) {
+            Some(BackupState::Waiting)
+        } else if self.failed.lock().unwrap().contains_key(path) {
+            Some(BackupState::Failed)
+        } else {
+            None
+        }
+    }
+
     pub fn backup_status(&self) -> BackupStatus {
         let mut s = self.status.lock().unwrap().clone();
         s.queued = self.queued.lock().unwrap().len();
@@ -468,11 +504,7 @@ impl Finisher {
                 .filter_map(Result::ok)
                 .map(|e| e.file)
                 .collect();
-            let backed_up: HashSet<String> = std::fs::read_to_string(folder.join(BACKUP_DONE))
-                .unwrap_or_default()
-                .lines()
-                .map(String::from)
-                .collect();
+            let backed_up = backed_up_in(&folder);
             for name in clips {
                 let path = folder.join(&name);
                 if self.cfg.recording.hash_chain && !hashed.contains(&name) {

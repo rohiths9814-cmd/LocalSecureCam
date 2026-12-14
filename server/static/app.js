@@ -272,6 +272,13 @@ function playFromTimeline(event) {
   playSegment(seg, Math.max(0, sec - secondsOfDay(seg.start)));
 }
 
+const BACKUP_LABEL = { done: 'Backed up', waiting: 'Uploading soon', failed: 'Upload failed' };
+const BACKUP_HINT = {
+  done: 'A copy is on the backup drive',
+  waiting: 'Waiting in the upload queue',
+  failed: 'The last upload failed; it will be tried again',
+};
+
 function renderClips() {
   const onlyMotion = $('motion-only').checked;
   const list = state.segments.filter((s) => !onlyMotion || s.motion).slice().reverse();
@@ -283,6 +290,7 @@ function renderClips() {
           : el('span', { class: 'noimg' }),
         el('button', { type: 'button', text: `${hhmm(s.start)}–${hhmm(s.end)}`, onclick: () => playSegment(s, 0) }),
         s.motion ? el('span', { class: 'badge', text: 'Motion' }) : '',
+        s.backup ? el('span', { class: `badge backup-${s.backup}`, text: BACKUP_LABEL[s.backup], title: BACKUP_HINT[s.backup] }) : '',
         el('span', { class: 'size', text: fmtSize(s.sizeBytes) }),
         el('a', { href: `${base()}/recordings/${encodeURIComponent(s.file)}?download=1`, text: 'Download' }),
         el('button', { type: 'button', class: 'delete', text: 'Delete', onclick: () => deleteClip(s) }))

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'api.dart';
 import 'screens/home.dart';
 import 'screens/login.dart';
+import 'theme.dart';
 
 void main() => runApp(const LocalSecureCamApp());
 
@@ -13,11 +14,9 @@ class LocalSecureCamApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'LocalSecureCam',
-      theme: ThemeData(
-        colorSchemeSeed: const Color(0xFF4F8CFF),
-        brightness: Brightness.dark,
-        useMaterial3: true,
-      ),
+      debugShowCheckedModeBanner: false,
+      theme: buildTheme(),
+      themeMode: ThemeMode.light,
       home: const StartScreen(),
     );
   }
@@ -38,7 +37,8 @@ class _StartScreenState extends State<StartScreen> {
     Api.restore().then((api) {
       if (!mounted) return;
       Navigator.of(context).pushReplacement(MaterialPageRoute(
-        builder: (_) => api == null ? const LoginScreen() : HomeScreen(api: api),
+        builder: (_) =>
+            api == null ? const LoginScreen() : HomeScreen(api: api),
       ));
     });
   }
