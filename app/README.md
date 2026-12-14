@@ -6,39 +6,27 @@ The app talks to the recorder over your home network, so the phone needs to be o
 
 ## Build it
 
-You need the [Flutter SDK](https://docs.flutter.dev/get-started/install) (3.22 or newer) and, for Android, Android Studio or the Android command-line tools.
+You need the [Flutter SDK](https://docs.flutter.dev/get-started/install) (a recent version; it was checked with 3.50) and, for Android, Android Studio or the Android command-line tools.
 
-1. Generate the platform folders (this keeps `lib/` and `pubspec.yaml` as they are):
+The Android project is already set up in `android/` (with internet access and plain HTTP on your network allowed).
+
+1. Get the packages:
 
    ```
    cd app
-   flutter create . --platforms android --project-name localsecurecam --org com.localsecurecam
-   rm test/widget_test.dart     # the sample test made by flutter create doesn't apply here
    flutter pub get
    ```
 
-2. Let the app reach the recorder over plain HTTP on your network. In `android/app/src/main/AndroidManifest.xml`, add above `<application`:
-
-   ```xml
-   <uses-permission android:name="android.permission.INTERNET"/>
-   ```
-
-   and add this attribute to the `<application ...>` tag:
-
-   ```xml
-   android:usesCleartextTraffic="true"
-   ```
-
-   (If you serve the dashboard over HTTPS, skip the cleartext line.)
-
-3. Run it on a phone plugged in by USB (with USB debugging on), or build an APK to install:
+2. Run it on a phone plugged in by USB (with USB debugging on), or build an APK to install:
 
    ```
    flutter run
    flutter build apk --release      # app-release.apk is in build/app/outputs/flutter-apk/
    ```
 
-4. Open the app and enter the recorder's address, such as `192.168.31.10:8080`, with your dashboard username and password.
+   The release APK is signed with Flutter's debug key, which is fine for installing on your own phone but not for the Play Store.
+
+3. Open the app and enter the recorder's address, such as `192.168.31.10:8080`, with your dashboard username and password.
 
 For an iPhone, run `flutter create . --platforms ios` instead, and add `NSAppTransportSecurity` with `NSAllowsLocalNetworking` set to true in `ios/Runner/Info.plist`. Building for iPhone needs a Mac with Xcode.
 
