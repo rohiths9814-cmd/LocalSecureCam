@@ -42,13 +42,17 @@ class Clip {
         end = j['end'] as String,
         sizeBytes = (j['sizeBytes'] as num).toInt(),
         motion = j['motion'] as bool,
-        thumbnail = (j['thumbnail'] as bool?) ?? false;
+        thumbnail = (j['thumbnail'] as bool?) ?? false,
+        backup = j['backup'] as String?;
   final String file;
   final String start;
   final String end;
   final int sizeBytes;
   final bool motion;
   final bool thumbnail;
+
+  /// 'done', 'waiting', 'failed', or null when it isn't being backed up.
+  final String? backup;
 }
 
 class Api {
@@ -65,7 +69,8 @@ class Api {
   bool get signedIn => _cookie != null && _csrf != null;
 
   /// Headers for video and images, which load outside this class.
-  Map<String, String> get mediaHeaders => {if (_cookie != null) 'Cookie': _cookie!};
+  Map<String, String> get mediaHeaders =>
+      {if (_cookie != null) 'Cookie': _cookie!};
 
   Uri uri(String path) => Uri.parse('$baseUrl$path');
 
@@ -102,7 +107,8 @@ class Api {
 
   /// Signs in. The password isn't stored; only the session cookie is,
   /// in the phone's secure storage.
-  static Future<Api> login(String server, String username, String password) async {
+  static Future<Api> login(
+      String server, String username, String password) async {
     final base = normalise(server);
     final res = await http
         .post(
@@ -176,9 +182,10 @@ class Api {
   }
 
   Future<dynamic> _delete(String path) async {
-    final res = await _client
-        .delete(uri(path), headers: {...mediaHeaders, 'X-CSRF-Token': _csrf ?? ''})
-        .timeout(const Duration(seconds: 30));
+    final res = await _client.delete(uri(path), headers: {
+      ...mediaHeaders,
+      'X-CSRF-Token': _csrf ?? ''
+    }).timeout(const Duration(seconds: 30));
     return _check(res);
   }
 
@@ -195,9 +202,22 @@ class Api {
       ((await _get('${_cam(id)}/dates')) as List).cast<String>();
 
   Future<List<Clip>> clips(String id, String date) async =>
-      ((await _get('${_cam(id)}/recordings?date=${Uri.encodeComponent(date)}')) as List)
+      ((await _get('${_cam(id)}/recordings?date=${Uri.encodeComponent(date)}'))
+              as List)
           .map((j) => Clip.fromJson(j as Map<String, dynamic>))
           .toList();
+
+  /// The newest clip today that has a thumbnail, for a camera's preview.
+  Future<Clip?> latestClip(String id) async {
+    final now = DateTime.now();
+    final today =
+        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    final list = await clips(id, today);
+    for (final c in list.reversed) {
+      if (c.thumbnail) return c;
+    }
+    return null;
+  }
 
   /// Deletes one finished clip and its thumbnail for good.
   Future<void> deleteClip(String id, String file) =>
@@ -215,13 +235,15 @@ class Api {
   /// Turns sound recording on or off for a camera. Returns a warning if the
   /// server couldn't save the choice.
   Future<String?> setAudio(String id, bool on) async {
-    final r = await _post('${_cam(id)}/audio', {'on': on}) as Map<String, dynamic>;
+    final r =
+        await _post('${_cam(id)}/audio', {'on': on}) as Map<String, dynamic>;
     return r['warning'] as String?;
   }
 
   /// Returns a warning if the server couldn't save the choice.
   Future<String?> setArmed(bool armed) async {
-    final r = await _post('/api/alerts/${armed ? 'arm' : 'disarm'}') as Map<String, dynamic>;
+    final r = await _post('/api/alerts/${armed ? 'arm' : 'disarm'}')
+        as Map<String, dynamic>;
     return r['warning'] as String?;
   }
 }

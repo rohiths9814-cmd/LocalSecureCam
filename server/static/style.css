@@ -62,6 +62,9 @@ main { display: grid; gap: 16px; padding: 16px; max-width: 1100px; margin: 0 aut
 .clips a { color: var(--muted); font-size: 13px; margin-left: auto; }
 .clips li button.delete { color: #ffb1b1; font-size: 13px; padding: 2px 4px; }
 .badge { background: #4a2f0c; color: #ffcf91; font-size: 12px; padding: 1px 7px; border-radius: 99px; }
+.badge.backup-done { background: #123a26; color: #9be3b8; }
+.badge.backup-waiting { background: #1d2a40; color: #a9c4f0; }
+.badge.backup-failed { background: #3a1f24; color: #ffb1b1; }
 .size { color: var(--muted); font-size: 13px; }
 .health { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
 .health li { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }

@@ -204,6 +204,8 @@ Clips can be copied as they finish to Google Drive (or anything [rclone](https:/
 
 2. Check it works: `rclone mkdir gdrive:LocalSecureCam && rclone lsd gdrive:`
 
+   Once it's on, each clip in the dashboard and the phone app shows **Backed up**, **Uploading soon** or **Upload failed**, and the phone app can list only the backed-up clips.
+
 3. In the config:
 
    ```toml

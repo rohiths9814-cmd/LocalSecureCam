@@ -554,6 +554,8 @@ struct SegmentInfo {
     size_bytes: u64,
     motion: bool,
     thumbnail: bool,
+    /// "done", "waiting", "failed", or null when it isn't being backed up.
+    backup: Option<crate::finisher::BackupState>,
 }
 
 async fn recordings(
@@ -570,6 +572,7 @@ async fn recordings(
         let evs = events_for(&app2, &c, date);
         let seg_len = Duration::seconds(app2.cfg.recording.segment_seconds as i64);
         let now = Local::now().naive_local();
+        let mut done_by_folder = std::collections::HashMap::new();
         let mut out = Vec::with_capacity(segs.len());
         for (i, s) in segs.iter().enumerate() {
             let mut end = s.start + seg_len;
@@ -580,12 +583,22 @@ async fn recordings(
             let motion = evs
                 .iter()
                 .any(|e| e.event.start < end && e.event.end >= s.start);
-            let thumbnail = library::find_segment(&app2.cfg.recordings_dir, c.id(), &s.file)
-                .map(|p| crate::finisher::thumb_path(&p))
+            let path = library::find_segment(&app2.cfg.recordings_dir, c.id(), &s.file);
+            let thumbnail = path
+                .as_ref()
+                .map(|p| crate::finisher::thumb_path(p))
                 .and_then(|t| std::fs::metadata(t).ok())
                 .is_some_and(|m| m.len() > 0);
+            let backup = path.as_ref().and_then(|p| {
+                let folder = p.parent()?.to_path_buf();
+                let done = done_by_folder
+                    .entry(folder.clone())
+                    .or_insert_with(|| crate::finisher::backed_up_in(&folder));
+                app2.finisher.backup_state(p, done)
+            });
             out.push(SegmentInfo {
                 thumbnail,
+                backup,
                 file: s.file.clone(),
                 start: s.start,
                 end,
