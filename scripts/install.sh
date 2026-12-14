@@ -70,7 +70,7 @@ if sudo test -f "$CONFIG"; then
   say "Keeping your settings in $CONFIG"
 else
   say "Creating $CONFIG from the example"
-  sudo install -m 644 "$REPO/server/config.example.toml" "$CONFIG"
+  sudo install -m 640 -o root -g "$RUN_GROUP" "$REPO/server/config.example.toml" "$CONFIG"
   NEW_CONFIG=1
 fi
 

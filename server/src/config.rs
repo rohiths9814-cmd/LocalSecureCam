@@ -430,8 +430,8 @@ impl Config {
         if readable && any {
             tracing::warn!(
                 "{} has a camera password in it and any user on this machine can read it. \
-                 Move it to the env file (see README) or run: sudo chmod 640 {}",
-                path.display(),
+                 Move it to the env file (see README), or run ./scripts/restart.sh, \
+                 which lets only root and the service read it",
                 path.display()
             );
         }

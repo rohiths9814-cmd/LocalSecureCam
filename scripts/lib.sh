@@ -38,6 +38,10 @@ check_config() {
 # needed and (re)starts it. $1 is the script to run again after a fix.
 check_and_start() {
   local again="$1"
+  # The settings can hold camera passwords: only root and the service may read them.
+  sudo chown "root:$RUN_GROUP" "$CONFIG"
+  sudo chmod 640 "$CONFIG"
+
   say "Checking the settings"
   if ! sudo bash -c "$(declare -f check_config); check_config \"\$@\"" _ "$ENVFILE" "$BIN" "$CONFIG"; then
     die "the settings have a problem (shown above). Fix $CONFIG or $ENVFILE, then run $again again."
