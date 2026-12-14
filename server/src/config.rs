@@ -86,6 +86,10 @@ pub struct CameraConfig {
     /// Copy this camera's clips to the backup remote (when backup is on).
     #[serde(default = "yes")]
     pub backup: bool,
+    /// Turn the picture this many degrees clockwise before looking for people,
+    /// for a camera mounted sideways or upside down (0, 90, 180 or 270).
+    #[serde(default)]
+    pub person_rotate: u16,
 }
 
 impl CameraConfig {
@@ -509,6 +513,12 @@ impl Config {
             }
             if !seen.insert(c.id.clone()) {
                 return Err(format!("camera id {:?} is used twice", c.id));
+            }
+            if ![0, 90, 180, 270].contains(&c.person_rotate) {
+                return Err(format!(
+                    "camera {:?}: person_rotate must be 0, 90, 180 or 270",
+                    c.id
+                ));
             }
         }
         if self.recording.segment_seconds < 10 {

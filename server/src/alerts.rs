@@ -336,8 +336,11 @@ impl Alerts {
         let min = self.cfg.detection.min_score;
         let root = self.cfg.recordings_dir.clone();
         let id = cam.id().to_string();
+        let turn = cam.cfg.person_rotate;
         let found = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
+            // The saved picture and the alert show it turned too, so people stand upright.
+            let jpeg = crate::detect::rotate(jpeg, turn)?;
             // Look a little below the bar too, so the log can say how close it came.
             let mut people = det.people(&jpeg, (min * 0.4).max(0.1))?;
             let closest = people.iter().map(|p| p.score).fold(0.0, f32::max);

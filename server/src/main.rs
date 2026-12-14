@@ -34,7 +34,7 @@ fn usage() -> ! {
         "usage:\n  localsecurecam [--config PATH]\n  localsecurecam hash-password\n  \
          localsecurecam check-config [--config PATH]\n  \
          localsecurecam test-alert [CAMERA] [--config PATH]\n  \
-         localsecurecam find-people PHOTO.jpg [--model PATH]\n\n\
+         localsecurecam find-people PHOTO.jpg [--rotate 90|180|270] [--model PATH]\n\n\
          The config path can also come from LSC_CONFIG (default {DEFAULT_CONFIG})."
     );
     std::process::exit(2);
@@ -64,9 +64,17 @@ fn hash_password_cli() {
 fn find_people_cli(mut args: impl Iterator<Item = String>) {
     let mut photo = None;
     let mut model = PathBuf::from(config::DEFAULT_PERSON_MODEL);
+    let mut turn = 0u16;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--model" => model = args.next().map(PathBuf::from).unwrap_or_else(|| usage()),
+            "--rotate" => {
+                turn = args
+                    .next()
+                    .and_then(|d| d.parse().ok())
+                    .filter(|d| [0, 90, 180, 270].contains(d))
+                    .unwrap_or_else(|| usage())
+            }
             p if photo.is_none() && !p.starts_with('-') => photo = Some(PathBuf::from(p)),
             _ => usage(),
         }
@@ -74,6 +82,7 @@ fn find_people_cli(mut args: impl Iterator<Item = String>) {
     let Some(photo) = photo else { usage() };
     let run = || -> Result<(), String> {
         let jpeg = std::fs::read(&photo).map_err(|e| format!("{}: {e}", photo.display()))?;
+        let jpeg = detect::rotate(jpeg, turn)?;
         let d = detect::Detector::load(&model)?;
         let started = std::time::Instant::now();
         let people = d.people(&jpeg, 0.4)?;
@@ -220,8 +229,13 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
             None => ", starts stopped".into(),
         };
         let audio = if c.audio { ", with sound" } else { "" };
+        let turn = if c.person_rotate != 0 {
+            format!(", people checked turned {}°", c.person_rotate)
+        } else {
+            String::new()
+        };
         println!(
-            "  {:<10} {:<16} {}  ({motion}{keep}{start}{audio})",
+            "  {:<10} {:<16} {}  ({motion}{keep}{start}{audio}{turn})",
             c.id,
             c.display_name(),
             camera::redact(&c.url)

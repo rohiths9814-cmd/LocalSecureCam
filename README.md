@@ -172,6 +172,7 @@ With `[detection] enabled = true`, each time motion starts (and every `every_sec
 - Every sighting is saved beside that day's clips (`people/` in the date folder) and listed in the app's **Alerts** tab. Clips with a person get a red **Person** tag. They are cleaned up with the footage.
 - Test the model on any photo: `localsecurecam find-people photo.jpg` prints what it found and saves `photo.people.jpg` with the boxes.
 - Too many false alarms: raise `min_score` (say 0.6). Missing people far from the camera: lower it (say 0.4).
+- Camera mounted on its side or upside down (people lie sideways in the picture): the model misses most of them. Set `person_rotate` on that camera to 90, 180 or 270 (degrees clockwise) so people stand upright. Try each with `localsecurecam find-people photo.jpg --rotate 270` to see which finds you. The saved picture and the alert are turned the same way.
 
 ### Alerts in the phone app (Firebase)
 
@@ -302,7 +303,7 @@ What it protects, honestly: with the key file on the SD card, someone who takes 
 - **H.265 cameras**: recordings are saved as-is. Chrome and Firefox usually can't play H.265, so set the camera to H.264 if you want playback and live view in the browser.
 - **Behind a reverse proxy with HTTPS**: set `auth.secure_cookies = true`. The login lockout counts by client IP, which will be the proxy's address.
 - **ffmpeg version**: motion detection needs ffmpeg 4.1 or newer (Raspberry Pi OS Bullseye and later are fine).
-- **Per-camera settings**: `keep_days`, `motion`, `motion_threshold`, `motion_alerts`, `autostart`, `record_hours`, `audio` and `enabled` can be set on each `[[cameras]]` block. See `config.example.toml`.
+- **Per-camera settings**: `keep_days`, `motion`, `motion_threshold`, `motion_alerts`, `autostart`, `record_hours`, `audio`, `backup`, `person_rotate` and `enabled` can be set on each `[[cameras]]` block. See `config.example.toml`.
 - **Adding a camera**: add a `[[cameras]]` block and run `./scripts/restart.sh`. No rebuild is needed.
 - **Thumbnails and the hash chain** can be turned off with `recording.thumbnails = false` and `recording.hash_chain = false`.
 - Log detail: `LSC_LOG=debug` in the env file.

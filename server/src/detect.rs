@@ -130,6 +130,29 @@ fn overlap(a: &Person, b: &Person) -> f32 {
     if union <= 0.0 { 0.0 } else { inter / union }
 }
 
+/// The picture turned `degrees` clockwise (0, 90, 180 or 270), as a JPEG.
+/// People standing sideways in a picture are hard for the model to see, so a
+/// camera mounted on its side gets its picture turned upright first.
+pub fn rotate(jpeg: Vec<u8>, degrees: u16) -> Result<Vec<u8>, String> {
+    let turn = degrees % 360;
+    if turn == 0 {
+        return Ok(jpeg);
+    }
+    let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("bad picture: {e}"))?;
+    let img = match turn {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        d => return Err(format!("can't turn a picture {d} degrees")),
+    };
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+        .encode_image(&img.to_rgb8())
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 /// The picture with a box around each person, as a JPEG.
 pub fn mark_people(jpeg: &[u8], people: &[Person]) -> Option<Vec<u8>> {
     let mut img: RgbImage = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
