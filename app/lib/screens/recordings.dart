@@ -65,6 +65,38 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
     }
   }
 
+  Future<void> _deleteClip(Clip c) async {
+    final when = '${hhmm(c.start)}–${hhmm(c.end)}';
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete this clip?'),
+        content: Text('The $when clip (${fmtSize(c.sizeBytes)}) will be deleted for good.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(foregroundColor: Theme.of(ctx).colorScheme.error),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (sure != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await widget.api.deleteClip(widget.camera.id, c.file);
+      setState(() {
+        if (_playing?.file == c.file) _playing = null;
+        _clips.removeWhere((x) => x.file == c.file);
+        if (_clips.isEmpty) _message = 'No recordings on this day.';
+      });
+      messenger.showSnackBar(SnackBar(content: Text('Deleted the $when clip.')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text("Couldn't delete the clip: $e")));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final shown = _clips.where((c) => !_motionOnly || c.motion).toList();
@@ -126,9 +158,18 @@ class _RecordingsScreenState extends State<RecordingsScreen> {
                           ),
                           title: Text('${hhmm(c.start)}–${hhmm(c.end)}'),
                           subtitle: Text(fmtSize(c.sizeBytes)),
-                          trailing: c.motion
-                              ? const Chip(label: Text('Motion'), visualDensity: VisualDensity.compact)
-                              : null,
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (c.motion)
+                                const Chip(label: Text('Motion'), visualDensity: VisualDensity.compact),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline),
+                                tooltip: 'Delete clip',
+                                onPressed: () => _deleteClip(c),
+                              ),
+                            ],
+                          ),
                           onTap: () => setState(() => _playing = c),
                         );
                       },

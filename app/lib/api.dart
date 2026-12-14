@@ -175,6 +175,13 @@ class Api {
     return _check(res);
   }
 
+  Future<dynamic> _delete(String path) async {
+    final res = await _client
+        .delete(uri(path), headers: {...mediaHeaders, 'X-CSRF-Token': _csrf ?? ''})
+        .timeout(const Duration(seconds: 30));
+    return _check(res);
+  }
+
   String _cam(String id) => '/api/cameras/${Uri.encodeComponent(id)}';
 
   Future<List<Camera>> cameras() async => ((await _get('/api/cameras')) as List)
@@ -191,6 +198,10 @@ class Api {
       ((await _get('${_cam(id)}/recordings?date=${Uri.encodeComponent(date)}')) as List)
           .map((j) => Clip.fromJson(j as Map<String, dynamic>))
           .toList();
+
+  /// Deletes one finished clip and its thumbnail for good.
+  Future<void> deleteClip(String id, String file) =>
+      _delete('${_cam(id)}/recordings/${Uri.encodeComponent(file)}');
 
   Uri liveUri(String id) => uri('${_cam(id)}/live/index.m3u8');
   Uri clipUri(String id, String file) =>

@@ -174,6 +174,7 @@ How the evidence works:
 
 - About a minute after each clip is finished, its size and SHA-256 are written to `hashes.log` in the day folder. Each line also holds the hash of the line before it, so the lines form a chain.
 - If someone edits a clip, its hash no longer matches. If someone deletes a clip, the chain still lists it. If someone also deletes its line from `hashes.log`, the chain breaks at the next line.
+- Clips you delete with the Delete button (in the dashboard or the phone app) are noted in `deleted.log` in the day folder, with who deleted them and when. The check then shows them as deleted from the app rather than missing. The clip being recorded right now can't be deleted.
 - **Check this day's footage** re-hashes every clip and reports how many match, changed, are missing or aren't hashed yet (the clip being recorded).
 - The export report lists each source clip with its hash and whether it still matches, the day's last chain hash, and the SHA-256 of the exported file. Keep the report with the video; anyone can check the video later with `sha256sum`.
 
@@ -292,6 +293,7 @@ All `/api` routes need a signed-in session. Changing requests (`POST`) also need
 | GET | `/api/cameras/{id}/dates` | Days that have recordings |
 | GET | `/api/cameras/{id}/recordings?date=YYYY-MM-DD` | Clips for a day, with motion flags |
 | GET | `/api/cameras/{id}/recordings/{file}` | Play a clip (`?download=1` to download) |
+| DELETE | `/api/cameras/{id}/recordings/{file}` | Delete a finished clip and its thumbnail |
 | GET | `/api/cameras/{id}/events?date=YYYY-MM-DD` | Motion events for a day |
 | GET | `/api/cameras/{id}/live/index.m3u8` | Live HLS stream |
 | GET | `/api/cameras/{id}/thumbs/{file}` | Thumbnail (JPEG) of a clip |

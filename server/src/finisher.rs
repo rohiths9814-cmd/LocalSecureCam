@@ -26,6 +26,8 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 pub const HASH_LOG: &str = "hashes.log";
+/// Clips someone deleted on purpose from the app, one JSON line each.
+pub const DELETE_LOG: &str = "deleted.log";
 const BACKUP_DONE: &str = "backup.done";
 
 // ===================== hashing =====================
@@ -129,6 +131,8 @@ pub enum ClipState {
     Missing,
     /// No hash yet (still recording, finished in the last minute, or added by hand).
     NotHashed,
+    /// Gone, and the deletion log says someone deleted it from the app.
+    Deleted,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -208,10 +212,16 @@ pub fn verify_folder(root: &Path, camera: &str, date: NaiveDate) -> FolderCheck 
         .filter(|(f, _)| !on_disk.contains(f))
         .collect();
     missing.sort();
+    let deleted = read_deletions(&folder);
     for (f, sha) in missing {
+        let state = if deleted.contains(f) {
+            ClipState::Deleted
+        } else {
+            ClipState::Missing
+        };
         clips.push(ClipCheck {
             file: f.clone(),
-            state: ClipState::Missing,
+            state,
             sha256: Some(sha.clone()),
         });
     }
@@ -224,6 +234,46 @@ pub fn verify_folder(root: &Path, camera: &str, date: NaiveDate) -> FolderCheck 
         last_hash: (entries > 0).then_some(prev),
         clips,
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Deletion {
+    file: String,
+    at: NaiveDateTime,
+    by: String,
+}
+
+fn read_deletions(folder: &Path) -> Vec<String> {
+    std::fs::read_to_string(folder.join(DELETE_LOG))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Deletion>(l).ok())
+        .map(|d| d.file)
+        .collect()
+}
+
+/// Deletes a finished clip and its thumbnail. The deletion is noted first,
+/// with who did it, so the footage check shows the clip as deleted on
+/// purpose rather than missing. The hash chain itself is left alone.
+pub fn delete_clip(path: &Path, by: &str) -> std::io::Result<()> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(std::io::Error::other("not a clip"));
+    };
+    let entry = Deletion {
+        file: name.to_string(),
+        at: camera::now(),
+        by: by.to_string(),
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join(DELETE_LOG))?;
+    writeln!(f, "{}", serde_json::to_string(&entry).unwrap_or_default())?;
+    f.sync_data()?;
+    std::fs::remove_file(path)?;
+    let _ = std::fs::remove_file(thumb_path(path));
+    Ok(())
 }
 
 /// Checks a single clip against its folder's chain (for exports).
@@ -506,6 +556,11 @@ impl Finisher {
     async fn upload_loop(self: Arc<Self>, mut rx: mpsc::Receiver<BackupJob>) {
         let b = &self.cfg.backup;
         while let Some(job) = rx.recv().await {
+            if !job.local.is_file() {
+                // Deleted from the app while it waited in the queue.
+                self.queued.lock().unwrap().remove(&job.local);
+                continue;
+            }
             let dest = format!(
                 "{}/{}/{}/{}",
                 b.remote.trim_end_matches('/'),
@@ -704,6 +759,30 @@ mod tests {
         let r = verify_folder(&root, "cam", date);
         assert!(!r.chain_intact);
         assert!(r.problem.unwrap().contains("line 2"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn deleted_clips_show_as_deleted() {
+        let root = tmp("delete");
+        let date = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let folder = date_dir(&root, "cam", date);
+        std::fs::create_dir_all(&folder).unwrap();
+        for n in ["2026-12-14_10-00-00.mp4", "2026-12-14_10-05-00.mp4"] {
+            std::fs::write(folder.join(n), n).unwrap();
+            append_chain(&folder, "cam", n).unwrap();
+        }
+        let clip = folder.join("2026-12-14_10-00-00.mp4");
+        std::fs::write(thumb_path(&clip), "jpg").unwrap();
+        delete_clip(&clip, "admin").unwrap();
+        assert!(!clip.exists());
+        assert!(!thumb_path(&clip).exists());
+        std::fs::remove_file(folder.join("2026-12-14_10-05-00.mp4")).unwrap();
+        let r = verify_folder(&root, "cam", date);
+        let state = |f: &str| r.clips.iter().find(|c| c.file == f).unwrap().state;
+        assert_eq!(state("2026-12-14_10-00-00.mp4"), ClipState::Deleted);
+        assert_eq!(state("2026-12-14_10-05-00.mp4"), ClipState::Missing);
+        assert!(r.chain_intact);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
