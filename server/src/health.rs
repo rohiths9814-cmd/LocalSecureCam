@@ -63,6 +63,8 @@ pub struct AlertsHealth {
     pub on_motion: bool,
     /// Disarmed means no motion alerts; recording carries on.
     pub armed: bool,
+    /// True while you're home (alerts paused); None when [home] isn't set up.
+    pub home: Option<bool>,
     #[serde(flatten)]
     pub log: AlertLog,
 }
@@ -235,6 +237,7 @@ pub fn system_health(
             motion_hours: cfg.alerts.motion_hours.clone(),
             on_motion: cfg.alerts.on_motion,
             armed: alerts.armed(),
+            home: alerts.home(),
             log: alerts.log(),
         },
         backup,

@@ -16,6 +16,7 @@ mod finisher;
 mod health;
 mod library;
 mod motion;
+mod presence;
 mod sightings;
 mod storage;
 mod web;
@@ -296,6 +297,14 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
             }
         );
     }
+    let h = &cfg.home;
+    if !h.phones.is_empty() {
+        println!(
+            "Home:        alerts pause while {} is on the Wi-Fi (back on {} min after)",
+            h.phones.join(" or "),
+            h.away_after_minutes
+        );
+    }
     if let Some(f) = &a.fcm {
         match fcm::Fcm::load(&f.service_account) {
             Ok(k) => println!("App alerts:  Firebase project {}", k.project()),
@@ -393,6 +402,9 @@ async fn run(cfg: Arc<Config>) {
     }
     if !alerts.armed() {
         tracing::info!("motion alerts are disarmed");
+    }
+    if let Some(home) = alerts.presence() {
+        workers.push(tokio::spawn(home.run()));
     }
     workers.push(tokio::spawn(run_schedules(
         cfg.clone(),

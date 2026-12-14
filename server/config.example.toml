@@ -97,6 +97,13 @@ min_score = 0.5           # 0 to 1; higher means fewer false alarms, may miss so
 every_seconds = 10        # while motion goes on, check a new picture this often
 hours = ""                # e.g. "18:00-06:00" for night only; empty = any time
 
+[home]
+# Pause motion and person alerts while your phone is on the home Wi-Fi.
+# Recording carries on. Give each phone a fixed address in your router first.
+phones = []               # e.g. ["192.168.31.50"]; empty = off
+away_after_minutes = 10   # alerts come back once no phone is seen for this long
+check_every_seconds = 30  # how often the Pi looks for the phones
+
 [export]
 max_minutes = 120   # longest range you can export as one file
 keep_hours = 24     # exported files are deleted after this long (0 = keep)

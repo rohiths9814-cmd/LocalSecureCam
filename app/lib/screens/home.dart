@@ -286,7 +286,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   'alerts',
                   a == null || a['enabled'] != true
                       ? 'Off'
-                      : (a['armed'] == true ? 'On' : 'Paused')),
+                      : a['armed'] != true
+                          ? 'Paused'
+                          : (a['home'] == true ? 'Home' : 'On')),
             ],
           ),
         ],

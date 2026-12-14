@@ -174,6 +174,21 @@ With `[detection] enabled = true`, each time motion starts (and every `every_sec
 - Too many false alarms: raise `min_score` (say 0.6). Missing people far from the camera: lower it (say 0.4).
 - Camera mounted on its side or upside down (people lie sideways in the picture): the model misses most of them. Set `person_rotate` on that camera to 90, 180 or 270 (degrees clockwise) so people stand upright. Try each with `localsecurecam find-people photo.jpg --rotate 270` to see which finds you. The saved picture and the alert are turned the same way.
 
+### Pause alerts while you're home
+
+List your phones under `[home]` and motion and person alerts stop while any of them is on the home Wi-Fi. Recording carries on, and camera and drive alerts still come. Person checks stop too, which saves the Pi's CPU.
+
+```toml
+[home]
+phones = ["192.168.31.50"]
+away_after_minutes = 10
+```
+
+- Every `check_every_seconds` (30) the Pi sends each phone one tiny packet and looks in `/proc/net/arp` for its answer. A phone on the Wi-Fi answers even while asleep. Nothing needs installing on the phone.
+- Phones drop off the Wi-Fi now and then, so alerts only come back once no phone has been seen for `away_after_minutes`.
+- Find the phone's address in its Wi-Fi settings, or in your router's list of devices. Give it a fixed address in the router (DHCP reservation), or the Pi may lose track of it. On Android, also check that the phone uses the same private address for your home Wi-Fi each time (Wi-Fi > your network > Privacy), which is the default.
+- `localsecurecam check-config` shows the phones, and the log says `you're home` and `alerts back on` as you come and go. The dashboard and the app show **Home** while alerts are paused this way.
+
 ### Alerts in the phone app (Firebase)
 
 The phone app can get alerts itself, with the picture, through your own free Firebase project. The Pi sends to Google, Google wakes the phone. At home the notification shows the full picture from the Pi; away from home it shows a small preview that travels inside the message.
