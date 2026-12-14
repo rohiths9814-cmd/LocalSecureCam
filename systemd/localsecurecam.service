@@ -12,6 +12,8 @@ ExecStart=/usr/local/bin/localsecurecam --config /etc/localsecurecam/config.toml
 # Optional: LSC_PASSWORD_HASH, camera passwords and alert tokens used as ${NAME}
 # in config.toml, and LSC_LOG. Keep this file chmod 640 or 600.
 EnvironmentFile=-/etc/localsecurecam/env
+# Keeps small app state (armed/disarmed) in /var/lib/localsecurecam.
+StateDirectory=localsecurecam
 
 Restart=always
 RestartSec=5

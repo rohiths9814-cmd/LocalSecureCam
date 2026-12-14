@@ -56,6 +56,8 @@ main { display: grid; gap: 16px; padding: 16px; max-width: 1100px; margin: 0 aut
 .clips { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 6px; max-height: 360px; overflow-y: auto; }
 .clips li { display: flex; gap: 10px; align-items: center; padding: 6px 8px; border-radius: 8px; border: 1px solid transparent; }
 .clips li.playing { border-color: var(--accent); }
+.clips img { width: 96px; height: 54px; object-fit: cover; border-radius: 6px; background: #000; flex: none; }
+.clips .noimg { width: 96px; height: 54px; border-radius: 6px; background: #0c0f13; flex: none; }
 .clips li button { background: transparent; padding: 2px 0; font-variant-numeric: tabular-nums; }
 .clips a { color: var(--muted); font-size: 13px; margin-left: auto; }
 .badge { background: #4a2f0c; color: #ffcf91; font-size: 12px; padding: 1px 7px; border-radius: 99px; }
@@ -65,6 +67,14 @@ main { display: grid; gap: 16px; padding: 16px; max-width: 1100px; margin: 0 aut
 .health li.bad { border-color: #6b2a33; background: #22161a; }
 .health .muted { font-size: 13px; }
 .health .err { flex-basis: 100%; font-size: 13px; color: #ffb1b1; overflow-wrap: anywhere; }
+.preview { position: absolute; bottom: 52px; transform: translateX(-50%); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 4px; pointer-events: none; z-index: 2; text-align: center; font-size: 12px; }
+.preview img { display: block; width: 160px; height: 90px; object-fit: cover; border-radius: 5px; background: #000; }
+.export-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.export-row label { display: flex; gap: 6px; align-items: center; color: var(--muted); }
+.export-row input { font: inherit; color: var(--text); background: #0c0f13; border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; }
+#export-msg a, #export-msg a:visited { color: var(--accent); margin-left: 8px; }
+.bad-text { color: #ffb1b1; }
+#arm[aria-pressed="false"] { border-color: #6b5a2a; color: #ffd98a; }
 .alerts-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }
 .alerts-row p { flex: 1; margin: 0; min-width: 220px; }
 body.login { display: grid; place-items: center; min-height: 100vh; padding: 16px; }

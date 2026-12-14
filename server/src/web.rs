@@ -27,6 +27,8 @@ pub struct App {
     pub cameras: Vec<Arc<Camera>>,
     pub auth: Auth,
     pub alerts: Arc<Alerts>,
+    pub finisher: Arc<crate::finisher::Finisher>,
+    pub exporter: crate::export::Exporter,
     pub started: std::time::Instant,
 }
 
@@ -44,14 +46,22 @@ pub fn router(app: Shared) -> Router {
         .route("/api/cameras/{id}/recordings/{file}", get(recording_file))
         .route("/api/cameras/{id}/events", get(events))
         .route("/api/cameras/{id}/live/{file}", get(live_file))
+        .route("/api/cameras/{id}/thumbs/{file}", get(thumbnail))
+        .route("/api/cameras/{id}/verify", get(verify))
+        .route("/api/cameras/{id}/export", post(export_clip))
+        .route("/api/exports", get(list_exports))
+        .route("/api/exports/{file}", get(export_file))
         .route("/api/health", get(health_details))
         .route("/api/alerts/test", post(test_alert))
+        .route("/api/alerts/arm", post(arm))
+        .route("/api/alerts/disarm", post(disarm))
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_login));
 
     Router::new()
         .merge(protected)
         .route("/login", get(login_page).post(login))
+        .route("/api/login", post(api_login))
         .route("/health", get(health))
         .route("/static/{file}", get(static_file))
         .layer(middleware::from_fn(security_headers))
@@ -214,6 +224,33 @@ struct LoginForm {
     password: String,
 }
 
+/// Checks a username and password, with the same lockout for the web page
+/// and the phone app. Err(true) means this address is locked out.
+async fn check_login(app: &Shared, ip: std::net::IpAddr, user: &str, pw: &str) -> Result<(), bool> {
+    if app.auth.is_locked(ip) {
+        return Err(true);
+    }
+    let ok = if user.len() > 128 || pw.len() > 1024 {
+        false
+    } else {
+        let _slot = app.auth.verify_slots.acquire().await;
+        let app2 = app.clone();
+        let (user, pw) = (user.to_string(), pw.to_string());
+        tokio::task::spawn_blocking(move || app2.auth.verify(&user, &pw))
+            .await
+            .unwrap_or(false)
+    };
+    if !ok {
+        tracing::warn!("login: failed attempt from {ip}");
+        let locked = app.auth.login_failed(ip);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        return Err(locked);
+    }
+    app.auth.login_succeeded(ip);
+    tracing::info!("login: {user} signed in from {ip}");
+    Ok(())
+}
+
 async fn login(
     State(app): State<Shared>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -223,24 +260,7 @@ async fn login(
     if !same_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let ip = addr.ip();
-    if app.auth.is_locked(ip) {
-        return Redirect::to("/login?locked").into_response();
-    }
-    let ok = if form.username.len() > 128 || form.password.len() > 1024 {
-        false
-    } else {
-        let _slot = app.auth.verify_slots.acquire().await;
-        let app2 = app.clone();
-        let user = form.username.clone();
-        tokio::task::spawn_blocking(move || app2.auth.verify(&user, &form.password))
-            .await
-            .unwrap_or(false)
-    };
-    if !ok {
-        tracing::warn!("login: failed attempt from {ip}");
-        let locked = app.auth.login_failed(ip);
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    if let Err(locked) = check_login(&app, addr.ip(), &form.username, &form.password).await {
         return Redirect::to(if locked {
             "/login?locked"
         } else {
@@ -248,11 +268,39 @@ async fn login(
         })
         .into_response();
     }
-    app.auth.login_succeeded(ip);
-    tracing::info!("login: {} signed in from {ip}", form.username);
     let (token, _) = app.auth.create_session();
     let cookie = session_cookie(&app, &token, app.auth.session_max_age().as_secs());
     let mut res = Redirect::to("/").into_response();
+    res.headers_mut().insert(header::SET_COOKIE, cookie);
+    res
+}
+
+/// JSON login for the phone app: sets the same session cookie and returns
+/// the CSRF token to send with every change.
+async fn api_login(
+    State(app): State<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(form): Json<LoginForm>,
+) -> Response {
+    if !same_origin(&headers) {
+        return ApiError(StatusCode::FORBIDDEN, "wrong origin").into_response();
+    }
+    if let Err(locked) = check_login(&app, addr.ip(), &form.username, &form.password).await {
+        return if locked {
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed logins, try again later",
+            )
+        } else {
+            ApiError(StatusCode::UNAUTHORIZED, "wrong username or password")
+        }
+        .into_response();
+    }
+    let (token, session) = app.auth.create_session();
+    let cookie = session_cookie(&app, &token, app.auth.session_max_age().as_secs());
+    let mut res =
+        Json(json!({ "username": session.username, "csrfToken": session.csrf })).into_response();
     res.headers_mut().insert(header::SET_COOKIE, cookie);
     res
 }
@@ -274,7 +322,13 @@ async fn session_info(Extension(s): Extension<Session>) -> Json<serde_json::Valu
 async fn system_health(app: &Shared) -> health::SystemHealth {
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
-        health::system_health(&app.cfg, &app.cameras, &app.alerts, app.started)
+        health::system_health(
+            &app.cfg,
+            &app.cameras,
+            &app.alerts,
+            app.finisher.backup_status(),
+            app.started,
+        )
     })
     .await
     .expect("health check")
@@ -331,6 +385,19 @@ async fn test_alert(
     }
 }
 
+async fn set_armed(app: &App, armed: bool) -> Json<serde_json::Value> {
+    let warning = app.alerts.set_armed(armed).err();
+    Json(json!({ "armed": app.alerts.armed(), "warning": warning }))
+}
+
+async fn arm(State(app): State<Shared>) -> Json<serde_json::Value> {
+    set_armed(&app, true).await
+}
+
+async fn disarm(State(app): State<Shared>) -> Json<serde_json::Value> {
+    set_armed(&app, false).await
+}
+
 // ===================== cameras =====================
 
 #[derive(Serialize)]
@@ -343,6 +410,8 @@ struct CameraInfo {
     live: bool,
     motion_enabled: bool,
     last_motion: Option<NaiveDateTime>,
+    schedule: Option<String>,
+    audio: bool,
 }
 
 fn camera_info(app: &App, c: &Camera) -> CameraInfo {
@@ -354,6 +423,8 @@ fn camera_info(app: &App, c: &Camera) -> CameraInfo {
         live: c.live_ready(),
         motion_enabled: app.cfg.motion_on(&c.cfg),
         last_motion: c.last_motion(),
+        schedule: c.cfg.record_hours.clone(),
+        audio: c.cfg.audio,
     }
 }
 
@@ -452,6 +523,7 @@ struct SegmentInfo {
     end: NaiveDateTime,
     size_bytes: u64,
     motion: bool,
+    thumbnail: bool,
 }
 
 async fn recordings(
@@ -478,7 +550,12 @@ async fn recordings(
             let motion = evs
                 .iter()
                 .any(|e| e.event.start < end && e.event.end >= s.start);
+            let thumbnail = library::find_segment(&app2.cfg.recordings_dir, c.id(), &s.file)
+                .map(|p| crate::finisher::thumb_path(&p))
+                .and_then(|t| std::fs::metadata(t).ok())
+                .is_some_and(|m| m.len() > 0);
             out.push(SegmentInfo {
+                thumbnail,
                 file: s.file.clone(),
                 start: s.start,
                 end,
@@ -562,6 +639,132 @@ async fn live_file(
     let mut res = serve_file(path, req, ct).await;
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+// ===================== thumbnails, verify and export =====================
+
+async fn thumbnail(
+    State(app): State<Shared>,
+    Path((id, file)): Path<(String, String)>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let c = camera(&app, &id)?;
+    let root = app.cfg.recordings_dir.clone();
+    let path = tokio::task::spawn_blocking(move || {
+        library::find_segment(&root, c.id(), &file)
+            .map(|p| crate::finisher::thumb_path(&p))
+            .filter(|t| std::fs::metadata(t).is_ok_and(|m| m.len() > 0))
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "no thumbnail yet"))?;
+    let mut res = serve_file(path, req, "image/jpeg").await;
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
+    );
+    Ok(res)
+}
+
+/// Re-hashes a day's clips and checks them against the hash chain.
+async fn verify(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<DateQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let c = camera(&app, &id)?;
+    let date =
+        parse_date(&q.date).ok_or(ApiError(StatusCode::BAD_REQUEST, "date must be YYYY-MM-DD"))?;
+    let root = app.cfg.recordings_dir.clone();
+    let folders = tokio::task::spawn_blocking(move || {
+        // A day's clips can sit in the folder before it (just after midnight).
+        [date - Duration::days(1), date]
+            .iter()
+            .filter(|d| library::date_dir(&root, c.id(), **d).is_dir())
+            .map(|d| crate::finisher::verify_folder(&root, c.id(), *d))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    use crate::finisher::ClipState;
+    let count = |st: ClipState| {
+        folders
+            .iter()
+            .flat_map(|f| &f.clips)
+            .filter(|c| c.state == st)
+            .count()
+    };
+    let ok = folders.iter().all(|f| f.chain_intact)
+        && count(ClipState::Changed) == 0
+        && count(ClipState::Missing) == 0;
+    Ok(Json(json!({
+        "ok": ok,
+        "matching": count(ClipState::Ok),
+        "changed": count(ClipState::Changed),
+        "missing": count(ClipState::Missing),
+        "notHashed": count(ClipState::NotHashed),
+        "folders": folders,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ExportRequest {
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+}
+
+async fn export_clip(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<ExportRequest>,
+) -> Response {
+    let c = match camera(&app, &id) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    match app.exporter.export(&app.cfg, &c, req.from, req.to).await {
+        Ok(info) => Json(info).into_response(),
+        Err((code, msg)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_exports(State(app): State<Shared>) -> Json<Vec<serde_json::Value>> {
+    let cfg = app.cfg.clone();
+    Json(
+        tokio::task::spawn_blocking(move || crate::export::list(&cfg))
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+async fn export_file(
+    State(app): State<Shared>,
+    Path(file): Path<String>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    if !crate::export::valid_name(&file) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such export"));
+    }
+    let path = crate::export::dir(&app.cfg).join(&file);
+    if !path.is_file() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such export"));
+    }
+    let ct = if file.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "video/mp4"
+    };
+    let mut res = serve_file(path, req, ct).await;
+    // The name was checked above, so it's safe in a header.
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")) {
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+    }
     Ok(res)
 }
 

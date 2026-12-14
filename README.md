@@ -8,6 +8,12 @@ A small recorder (NVR) for IP cameras, built to run on a Raspberry Pi. It record
 - **Login**: a password-protected dashboard, with lockout after repeated wrong passwords.
 - **Phone alerts** through Telegram or ntfy, with a picture: motion (optionally only at night), a camera going offline and coming back, and the drive missing or nearly full.
 - **Health**: a panel showing when each camera last wrote video, today's clips and size, restarts and the last error, plus a `/health` check for uptime monitors.
+- **Thumbnails**: a small picture for each clip in the list, and a preview when you move the mouse along the timeline.
+- **Export with tamper evidence**: pick a time range and get one MP4 plus a report with SHA-256 hashes. Every clip's hash is chained when it's finished, so a changed or deleted clip shows up.
+- **Schedules and pausing alerts**: record only in set hours per camera, and pause motion alerts from the dashboard while you're home.
+- **Sound** (optional, per camera) and **off-site backup** of motion clips to Google Drive or any other rclone remote.
+- **Encrypted drive support**: a guide for LUKS, and an option to refuse to record unless the drive is encrypted.
+- **Phone app** (Flutter, in `app/`) for live view, recordings, health and pausing alerts.
 - **Everything in one config file**: cameras, retention, motion and alerts, with per-camera overrides and passwords kept in a separate env file.
 
 The server is written in Rust (`server/`) and uses `ffmpeg` for all video work. It uses about 25 MB of RAM.
@@ -20,6 +26,7 @@ The server is written in Rust (`server/`) and uses `ffmpeg` for all video work. 
 - With `require_mount` set, nothing is recorded unless that path is a mounted drive, so an unplugged pendrive can't fill the SD card. The camera shows `NO_STORAGE` instead.
 - Cleanup runs every `cleanup_interval_minutes`: day folders older than `keep_days` are deleted, then the oldest days until free space is above `min_free_percent`. Today's folder is never deleted.
 - Motion detection runs a second, light `ffmpeg` per camera that looks at keyframes only and logs scene changes to `events.jsonl` in each day folder.
+- When a clip is finished, the app makes its thumbnail (`<clip>.mp4.jpg`), adds its SHA-256 to the day's `hashes.log`, and queues it for backup if that's on.
 
 ## Install on the Raspberry Pi
 
@@ -120,6 +127,99 @@ The dashboard's **Health** panel shows, for each camera: its state, when it last
 
 `GET /health` (no login) answers **200** when everything is fine and **503** when a camera can't record, has stopped writing video, or the drive is missing or nearly full. Point Uptime Kuma or a similar monitor at it. `GET /api/health` (login required) gives the full details.
 
+## Export and tamper evidence
+
+Under **Recordings**, pick a day, set **From** and **to** (playing a clip fills them in) and press **Make one video**. You get one MP4 of that range (up to `export.max_minutes`, default 120) and a text report to download. Exports are kept for `export.keep_hours` (default 24) in `recordings_dir/.exports`.
+
+How the evidence works:
+
+- About a minute after each clip is finished, its size and SHA-256 are written to `hashes.log` in the day folder. Each line also holds the hash of the line before it, so the lines form a chain.
+- If someone edits a clip, its hash no longer matches. If someone deletes a clip, the chain still lists it. If someone also deletes its line from `hashes.log`, the chain breaks at the next line.
+- **Check this day's footage** re-hashes every clip and reports how many match, changed, are missing or aren't hashed yet (the clip being recorded).
+- The export report lists each source clip with its hash and whether it still matches, the day's last chain hash, and the SHA-256 of the exported file. Keep the report with the video; anyone can check the video later with `sha256sum`.
+
+This shows footage wasn't changed after it was recorded. It can't stop someone with full control of the Pi from rewriting both the clips and a whole new chain; for that, keep a copy elsewhere (the backup below, or the report's last chain hash sent to yourself).
+
+## Schedules and pausing alerts
+
+- `record_hours = "18:00-08:00"` on a camera records only in those hours (the window can cross midnight). The app starts and stops the camera when the window opens and closes; if you start or stop it by hand in between, that holds until the next change. Health shows "Outside its recording hours" instead of a problem.
+- The **Motion alerts on / paused** button at the top of the dashboard pauses motion alerts without stopping recording (camera-offline and drive alerts still go out). The choice is saved in `/var/lib/localsecurecam/state.json`, so it survives a restart. `alerts.motion_hours` still applies on top of it.
+
+## Sound
+
+Set `audio = true` on a camera that has a microphone. Sound is converted to AAC (64 kbit/s, 16 kHz), which costs a little CPU; video is still copied as-is. A camera without sound just records video. Recording sound may be restricted where you live, especially facing a street or a neighbour's property, so check the rules before turning it on.
+
+## Off-site backup
+
+Clips can be copied as they finish to Google Drive (or anything [rclone](https://rclone.org) supports), so footage survives the Pi or the pendrive being stolen.
+
+1. Install rclone and set up the remote **as the `pi` user** (the service runs as `pi`):
+
+   ```
+   sudo apt install -y rclone
+   rclone config
+   ```
+
+   Choose `n` (new remote), name it `gdrive`, storage `drive`, leave client id and secret empty, and pick scope `drive.file` (rclone can then see only the files it makes). The Pi has no browser, so answer `n` to "Use web browser" and run the `rclone authorize "drive" ...` line it shows on a computer that has rclone and a browser, then paste the result back.
+
+2. Check it works: `rclone mkdir gdrive:LocalSecureCam && rclone lsd gdrive:`
+
+3. In the config:
+
+   ```toml
+   [backup]
+   enabled = true
+   remote = "gdrive:LocalSecureCam"
+   motion_only = true       # false copies every clip (a lot of upload)
+   bandwidth_limit = "1M"   # keep some upload speed for everything else
+   remote_keep_days = 30
+   ```
+
+Uploads run one at a time; a failed upload is tried again 10 minutes later, and the last error shows on the Health panel. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.
+
+## Encrypting the drive
+
+If the pendrive is stolen, encrypted footage can't be watched. This uses LUKS, the standard Linux disk encryption. **Formatting erases everything on the drive**, so copy off anything you want to keep first, and check the device name twice.
+
+```
+sudo apt install -y cryptsetup
+lsblk -o NAME,SIZE,MODEL,MOUNTPOINT      # find the pendrive, e.g. sda1
+sudo systemctl stop localsecurecam
+sudo umount /mnt/cctv
+sudo cryptsetup luksFormat /dev/sda1     # ERASES the drive; pick a long passphrase and write it down
+sudo cryptsetup open /dev/sda1 cctv      # asks for that passphrase
+sudo mkfs.ext4 -L cctv /dev/mapper/cctv
+```
+
+So the Pi can unlock the drive by itself after a reboot, add a key file:
+
+```
+sudo dd if=/dev/urandom of=/root/cctv.key bs=64 count=1
+sudo chmod 400 /root/cctv.key
+sudo cryptsetup luksAddKey /dev/sda1 /root/cctv.key
+sudo blkid -s UUID -o value /dev/sda1    # note this UUID
+```
+
+Add to `/etc/crypttab` (with your UUID):
+
+```
+cctv  UUID=your-uuid-here  /root/cctv.key  luks,nofail
+```
+
+In `/etc/fstab`, remove any old line for the pendrive (or `/mnt/cctv`) and add:
+
+```
+/dev/mapper/cctv  /mnt/cctv  ext4  defaults,noatime,nofail  0  2
+```
+
+Then reboot, check `lsblk` shows `cctv` mounted on `/mnt/cctv`, make the folder (`sudo mkdir -p /mnt/cctv/recordings && sudo chown pi:pi /mnt/cctv/recordings`), and set `require_encryption = true` so the app refuses to record onto a drive that isn't encrypted. `localsecurecam check-config` and the Health panel show whether the drive is encrypted.
+
+What it protects, honestly: with the key file on the SD card, someone who takes the **pendrive alone** can't watch anything, but someone who takes the **whole Pi** can. To protect against that too, leave out the key file and the `/etc/crypttab` line (and add `noauto` to the options in the fstab line) and unlock by hand after each reboot (`sudo cryptsetup open /dev/sda1 cctv && sudo mount /mnt/cctv`); nothing records until you do. Keep the passphrase safe: without it and the key file, the footage can't be recovered.
+
+## Phone app
+
+`app/` has a Flutter app for Android (it should also build for iPhone) with live view, recordings with thumbnails, the health summary and the motion alerts on/paused switch. It signs in with the same username and password as the dashboard. See `app/README.md` to build it.
+
 ## Settings worth knowing
 
 - **Motion sensitivity**: `motion.threshold` (0 to 1, default 0.02). Lower catches smaller movement and more false alarms (trees, rain, night noise). If the camera has a low-resolution sub-stream, set `motion_url` for that camera to make detection much cheaper.
@@ -127,8 +227,9 @@ The dashboard's **Health** panel shows, for each camera: its state, when it last
 - **H.265 cameras**: recordings are saved as-is. Chrome and Firefox usually can't play H.265, so set the camera to H.264 if you want playback and live view in the browser.
 - **Behind a reverse proxy with HTTPS**: set `auth.secure_cookies = true`. The login lockout counts by client IP, which will be the proxy's address.
 - **ffmpeg version**: motion detection needs ffmpeg 4.1 or newer (Raspberry Pi OS Bullseye and later are fine).
-- **Per-camera settings**: `keep_days`, `motion`, `motion_threshold`, `motion_alerts`, `autostart` and `enabled` can be set on each `[[cameras]]` block. See `config.example.toml`.
+- **Per-camera settings**: `keep_days`, `motion`, `motion_threshold`, `motion_alerts`, `autostart`, `record_hours`, `audio` and `enabled` can be set on each `[[cameras]]` block. See `config.example.toml`.
 - **Adding a camera**: add a `[[cameras]]` block and run `sudo systemctl restart localsecurecam`. No rebuild is needed.
+- **Thumbnails and the hash chain** can be turned off with `recording.thumbnails = false` and `recording.hash_chain = false`.
 - Log detail: `LSC_LOG=debug` in the env file.
 
 ## API
@@ -139,7 +240,9 @@ All `/api` routes need a signed-in session. Changing requests (`POST`) also need
 | --- | --- | --- |
 | GET | `/health` | `ok`, disk free %, storage ready, each camera's status; 503 when something needs attention (no login needed) |
 | GET | `/api/health` | Full health details for each camera, the drive and alerts |
+| POST | `/api/login` | JSON sign-in for apps: `{"username", "password"}` gives `{"csrfToken"}` and the session cookie (no login needed) |
 | POST | `/api/alerts/test?camera={id}` | Send a test alert, with a picture if a camera is given |
+| POST | `/api/alerts/arm`, `/api/alerts/disarm` | Turn motion alerts on or pause them |
 | GET | `/api/cameras` | Cameras with status, live availability, last motion |
 | POST | `/api/cameras/{id}/start` | Start recording |
 | POST | `/api/cameras/{id}/stop` | Stop recording |
@@ -148,6 +251,10 @@ All `/api` routes need a signed-in session. Changing requests (`POST`) also need
 | GET | `/api/cameras/{id}/recordings/{file}` | Play a clip (`?download=1` to download) |
 | GET | `/api/cameras/{id}/events?date=YYYY-MM-DD` | Motion events for a day |
 | GET | `/api/cameras/{id}/live/index.m3u8` | Live HLS stream |
+| GET | `/api/cameras/{id}/thumbs/{file}` | Thumbnail (JPEG) of a clip |
+| GET | `/api/cameras/{id}/verify?date=YYYY-MM-DD` | Re-hash a day's clips and check the hash chain |
+| POST | `/api/cameras/{id}/export` | Export `{"from": "YYYY-MM-DDTHH:MM:SS", "to": ...}` as one MP4 and a report |
+| GET | `/api/exports`, `/api/exports/{file}` | List exports, download one |
 
 The old `GET /camera/{id}/start` and `/stop` links are gone: start and stop are now `POST` and need a login.
 

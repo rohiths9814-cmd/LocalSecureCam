@@ -15,6 +15,14 @@ pub struct Config {
     /// This stops the app filling the SD card when the pendrive is missing.
     #[serde(default)]
     pub require_mount: Option<PathBuf>,
+    /// If true, nothing is recorded unless the recordings folder is on an
+    /// encrypted (LUKS) drive.
+    #[serde(default)]
+    pub require_encryption: bool,
+    /// Where small settings changed from the dashboard (like arm/disarm) are kept.
+    /// Defaults to $STATE_DIRECTORY (set by systemd) or /var/lib/localsecurecam.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
     #[serde(default = "default_ffmpeg")]
     pub ffmpeg: PathBuf,
     #[serde(default)]
@@ -29,6 +37,10 @@ pub struct Config {
     pub auth: AuthConfig,
     #[serde(default)]
     pub alerts: AlertsConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
+    #[serde(default)]
+    pub export: ExportConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -63,6 +75,12 @@ pub struct CameraConfig {
     /// Send motion alerts for this camera (offline alerts are always sent).
     #[serde(default = "yes")]
     pub motion_alerts: bool,
+    /// Record the camera's sound too (converted to AAC).
+    #[serde(default)]
+    pub audio: bool,
+    /// Record only in these hours, e.g. "18:00-08:00". Empty means always.
+    #[serde(default)]
+    pub record_hours: Option<String>,
 }
 
 impl CameraConfig {
@@ -77,6 +95,15 @@ impl Config {
     }
     pub fn motion_threshold(&self, cam: &CameraConfig) -> f64 {
         cam.motion_threshold.unwrap_or(self.motion.threshold)
+    }
+    pub fn record_hours(&self, cam: &CameraConfig) -> Option<Hours> {
+        cam.record_hours.as_deref().and_then(Hours::parse)
+    }
+    pub fn state_dir(&self) -> PathBuf {
+        self.state_dir
+            .clone()
+            .or_else(|| std::env::var_os("STATE_DIRECTORY").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/var/lib/localsecurecam"))
     }
     pub fn keep_days(&self, camera_id: &str) -> i64 {
         self.cameras
@@ -97,6 +124,10 @@ pub struct RecordingConfig {
     pub stall_timeout_seconds: u64,
     /// Wait this long before reconnecting after ffmpeg exits.
     pub reconnect_delay_seconds: u64,
+    /// Save a small picture beside each finished clip.
+    pub thumbnails: bool,
+    /// Keep a SHA-256 hash chain of finished clips, to show they weren't edited.
+    pub hash_chain: bool,
 }
 
 impl Default for RecordingConfig {
@@ -106,6 +137,8 @@ impl Default for RecordingConfig {
             forced_restart_minutes: 120,
             stall_timeout_seconds: 30,
             reconnect_delay_seconds: 7,
+            thumbnails: true,
+            hash_chain: true,
         }
     }
 }
@@ -262,6 +295,53 @@ pub struct NtfyConfig {
     pub token: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BackupConfig {
+    pub enabled: bool,
+    /// Path to rclone (https://rclone.org), set up with `rclone config`.
+    pub rclone: PathBuf,
+    /// rclone destination, e.g. "gdrive:LocalSecureCam".
+    pub remote: String,
+    /// Copy only clips that had motion (true), or every clip (false).
+    pub motion_only: bool,
+    /// Upload speed limit, in rclone's format (e.g. "1M" for 1 MB/s). Empty = none.
+    pub bandwidth_limit: String,
+    /// Delete backed-up clips older than this from the remote (0 = keep forever).
+    pub remote_keep_days: u32,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rclone: PathBuf::from("/usr/bin/rclone"),
+            remote: String::new(),
+            motion_only: true,
+            bandwidth_limit: String::new(),
+            remote_keep_days: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExportConfig {
+    /// Longest clip that can be exported in one go.
+    pub max_minutes: u32,
+    /// Exported files are deleted after this many hours.
+    pub keep_hours: u32,
+}
+
+impl Default for ExportConfig {
+    fn default() -> Self {
+        Self {
+            max_minutes: 120,
+            keep_hours: 24,
+        }
+    }
+}
+
 fn telegram_api() -> String {
     "https://api.telegram.org".into()
 }
@@ -391,6 +471,15 @@ impl Config {
             if c.keep_days.is_some_and(|d| d < 1) {
                 return Err(format!("camera {}: keep_days must be at least 1", c.id));
             }
+            if let Some(h) = &c.record_hours
+                && !h.trim().is_empty()
+                && Hours::parse(h).is_none()
+            {
+                return Err(format!(
+                    "camera {}: record_hours {h:?} should look like \"18:00-08:00\"",
+                    c.id
+                ));
+            }
         }
         if self.retention.keep_days < 1 {
             return Err("retention.keep_days must be at least 1".into());
@@ -411,6 +500,18 @@ impl Config {
             && (t.bot_token.trim().is_empty() || t.chat_id.trim().is_empty())
         {
             return Err("alerts.telegram needs both bot_token and chat_id".into());
+        }
+        if self.backup.enabled && self.backup.remote.trim().is_empty() {
+            return Err(
+                "backup is enabled but backup.remote is empty (e.g. \"gdrive:LocalSecureCam\")"
+                    .into(),
+            );
+        }
+        if self.backup.remote.starts_with('-') || self.backup.bandwidth_limit.starts_with('-') {
+            return Err("backup.remote and backup.bandwidth_limit can't start with '-'".into());
+        }
+        if self.export.max_minutes == 0 {
+            return Err("export.max_minutes must be at least 1".into());
         }
         if a.enabled && a.telegram.is_none() && a.ntfy.is_none() {
             return Err(

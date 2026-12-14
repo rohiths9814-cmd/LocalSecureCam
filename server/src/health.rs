@@ -4,8 +4,9 @@
 use crate::alerts::{AlertLog, Alerts};
 use crate::camera::{Camera, Status};
 use crate::config::Config;
+use crate::finisher::BackupStatus;
 use crate::library::{date_dir, segment_start};
-use crate::storage::{disk_space, storage_ready};
+use crate::storage::{disk_space, encrypted_path, storage_ready};
 use chrono::{DateTime, Local, NaiveDateTime};
 use serde::Serialize;
 use std::time::{Duration, Instant};
@@ -31,6 +32,11 @@ pub struct CameraHealth {
     pub restarts: u64,
     pub last_error: Option<String>,
     pub last_error_at: Option<NaiveDateTime>,
+    /// Recording hours, if the camera has a schedule.
+    pub schedule: Option<String>,
+    /// Plain-language note that isn't a problem (like being outside its hours).
+    pub note: Option<String>,
+    pub audio: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,6 +49,9 @@ pub struct StorageHealth {
     pub free_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     pub low: bool,
+    /// Whether the drive is LUKS-encrypted (None if it can't be told).
+    pub encrypted: Option<bool>,
+    pub must_be_encrypted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -51,6 +60,9 @@ pub struct AlertsHealth {
     pub enabled: bool,
     pub services: Vec<&'static str>,
     pub motion_hours: String,
+    pub on_motion: bool,
+    /// Disarmed means no motion alerts; recording carries on.
+    pub armed: bool,
     #[serde(flatten)]
     pub log: AlertLog,
 }
@@ -64,6 +76,7 @@ pub struct SystemHealth {
     pub storage: StorageHealth,
     pub cameras: Vec<CameraHealth>,
     pub alerts: AlertsHealth,
+    pub backup: BackupStatus,
 }
 
 fn local(t: std::time::SystemTime) -> NaiveDateTime {
@@ -124,7 +137,11 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
         None
     } else {
         match status {
-            Status::NoStorage => Some("The recordings drive isn't mounted.".to_string()),
+            Status::NoStorage => Some(if cfg.require_encryption {
+                "The recordings drive isn't mounted or isn't encrypted.".to_string()
+            } else {
+                "The recordings drive isn't mounted.".to_string()
+            }),
             Status::Starting | Status::Reconnecting => match cam.down_for() {
                 Some((d, t)) if d >= offline_after => Some(format!(
                     "Can't reach the camera since {}.",
@@ -144,6 +161,14 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
             Status::Stopped => None,
         }
     };
+    let schedule = cam.cfg.record_hours.clone();
+    let note = match (cfg.record_hours(&cam.cfg), status) {
+        (Some(h), Status::Stopped) if !h.contains(now.time()) => Some(format!(
+            "Outside its recording hours ({}).",
+            schedule.as_deref().unwrap_or_default()
+        )),
+        _ => None,
+    };
     let (err_at, err) = cam
         .last_error()
         .map_or((None, None), |(t, e)| (Some(t), Some(e)));
@@ -161,6 +186,9 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
         restarts: cam.restarts(),
         last_error: err,
         last_error_at: err_at,
+        schedule,
+        note,
+        audio: cam.cfg.audio,
     }
 }
 
@@ -181,6 +209,8 @@ pub fn storage_health(cfg: &Config) -> StorageHealth {
         free_bytes: space.map(|s| s.0),
         total_bytes: space.map(|s| s.1),
         low: free_percent.is_some_and(|f| f < cfg.alerts.low_disk_percent),
+        encrypted: encrypted_path(cfg),
+        must_be_encrypted: cfg.require_encryption,
     }
 }
 
@@ -188,6 +218,7 @@ pub fn system_health(
     cfg: &Config,
     cameras: &[std::sync::Arc<Camera>],
     alerts: &Alerts,
+    backup: BackupStatus,
     started: Instant,
 ) -> SystemHealth {
     let storage = storage_health(cfg);
@@ -202,7 +233,10 @@ pub fn system_health(
             enabled: cfg.alerts.enabled,
             services: alerts.services(),
             motion_hours: cfg.alerts.motion_hours.clone(),
+            on_motion: cfg.alerts.on_motion,
+            armed: alerts.armed(),
             log: alerts.log(),
         },
+        backup,
     }
 }

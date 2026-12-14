@@ -14,6 +14,14 @@ recordings_dir = "/mnt/cctv/recordings"
 # Pi's SD card when the pendrive isn't plugged in. Remove to turn off.
 require_mount = "/mnt/cctv"
 
+# Don't record unless the recordings drive is LUKS-encrypted (see README,
+# "Encrypting the drive"). Leave false until the drive is set up.
+require_encryption = false
+
+# Where the app keeps small settings it changes itself (like armed/disarmed).
+# Default: /var/lib/localsecurecam (made by the systemd service).
+# state_dir = "/var/lib/localsecurecam"
+
 ffmpeg = "/usr/bin/ffmpeg"
 
 [recording]
@@ -21,6 +29,8 @@ segment_seconds = 300          # one file per 5 minutes
 forced_restart_minutes = 120   # restart ffmpeg every 2 hours (0 = never)
 stall_timeout_seconds = 30     # restart ffmpeg if it goes quiet this long
 reconnect_delay_seconds = 7
+thumbnails = true              # a small picture of each clip for the dashboard
+hash_chain = true              # record a SHA-256 of each clip so edits or deletions show
 
 [retention]
 keep_days = 7
@@ -69,6 +79,20 @@ snapshot = true              # attach a picture
 # url = "https://ntfy.sh/pick-a-long-random-topic-name"
 # token = "${NTFY_TOKEN}"    # only for a protected topic
 
+[export]
+max_minutes = 120   # longest range you can export as one file
+keep_hours = 24     # exported files are deleted after this long (0 = keep)
+
+[backup]
+# Copy clips to Google Drive (or any rclone remote) as they finish.
+# Set up the remote first with `rclone config` (see README).
+enabled = false
+rclone = "/usr/bin/rclone"
+remote = "gdrive:LocalSecureCam"
+motion_only = true        # only clips that had motion; false = every clip
+bandwidth_limit = ""      # e.g. "1M" to cap uploads at 1 MB/s; empty = no limit
+remote_keep_days = 30     # delete backups older than this from the remote (0 = keep)
+
 # One [[cameras]] block per camera. Only id and url are required.
 [[cameras]]
 id = "camera1"
@@ -84,6 +108,8 @@ url = "rtsp://192.168.31.196:554/"
 # motion_threshold = 0.05    # less sensitive than the default
 # motion_alerts = false      # still mark motion, but don't send alerts
 # autostart = false          # don't start recording when the app starts
+# record_hours = "18:00-08:00"  # only record in these hours (replaces autostart)
+# audio = true               # record sound too, if the camera has a microphone
 # enabled = false            # ignore this camera without deleting its settings
 
 [[cameras]]

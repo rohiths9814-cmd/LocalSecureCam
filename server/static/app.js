@@ -93,6 +93,7 @@ function renderCameraHeader() {
   const btn = $('toggle-rec');
   btn.textContent = c.enabled ? 'Stop recording' : 'Start recording';
   btn.className = c.enabled ? 'danger' : '';
+  $('schedule').textContent = c.schedule ? `Records ${c.schedule}` : '';
   $('last-motion').textContent = c.motionEnabled
     ? (c.lastMotion ? `Last motion ${c.lastMotion.slice(0, 10) === todayStr() ? hhmm(c.lastMotion) : c.lastMotion.replace('T', ' ').slice(0, 16)}` : 'No motion yet')
     : '';
@@ -253,6 +254,9 @@ function renderClips() {
   $('clips').replaceChildren(
     ...list.map((s) =>
       el('li', { class: s.file === state.playing ? 'playing' : '', 'data-file': s.file },
+        s.thumbnail
+          ? el('img', { src: `${base()}/thumbs/${encodeURIComponent(s.file)}`, alt: '', loading: 'lazy', onclick: () => playSegment(s, 0) })
+          : el('span', { class: 'noimg' }),
         el('button', { type: 'button', text: `${hhmm(s.start)}–${hhmm(s.end)}`, onclick: () => playSegment(s, 0) }),
         s.motion ? el('span', { class: 'badge', text: 'Motion' }) : '',
         el('span', { class: 'size', text: fmtSize(s.sizeBytes) }),
@@ -271,6 +275,8 @@ function playSegment(seg, offset) {
     player.play().catch(() => {});
   }, { once: true });
   $('now-playing').textContent = `Playing ${seg.start.replace('T', ' ')}`;
+  $('export-from').value = timeOf(seg.start);
+  $('export-to').value = timeOf(seg.end);
   for (const li of $('clips').children) li.classList.toggle('playing', li.dataset.file === seg.file);
   showCursor(secondsOfDay(seg.start) + offset);
 }
@@ -282,6 +288,133 @@ function showCursor(sec) {
     $('timeline-bars').append(cursor);
   }
   cursor.style.left = pct(sec);
+}
+
+// Hovering the timeline shows that clip's thumbnail.
+function segmentAt(event) {
+  const rect = $('timeline').getBoundingClientRect();
+  const sec = ((event.clientX - rect.left) / rect.width) * DAY;
+  const seg = state.segments.find((s) => secondsOfDay(s.start) <= sec && sec < secondsOfDay(s.end));
+  return { seg, sec, x: event.clientX - rect.left };
+}
+
+function showPreview(event) {
+  const { seg, sec, x } = segmentAt(event);
+  const box = $('preview');
+  if (!seg) {
+    box.hidden = true;
+    return;
+  }
+  const img = $('preview-img');
+  if (seg.thumbnail) {
+    const src = `${base()}/thumbs/${encodeURIComponent(seg.file)}`;
+    if (img.getAttribute('src') !== src) img.src = src;
+    img.hidden = false;
+  } else {
+    img.hidden = true;
+  }
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  $('preview-time').textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  box.style.left = `${Math.max(84, Math.min(x, $('timeline').clientWidth - 84))}px`;
+  box.hidden = false;
+}
+
+// ---------- export and checking ----------
+
+async function makeExport(event) {
+  event.preventDefault();
+  const date = $('date').value;
+  const from = $('export-from').value;
+  const to = $('export-to').value;
+  if (!date || !from || !to) return;
+  const withSecs = (t) => (t.length === 5 ? `${t}:00` : t);
+  let toDate = date;
+  if (to <= from) {
+    // An end time earlier than the start means the next morning.
+    const d = new Date(`${date}T00:00:00`);
+    d.setDate(d.getDate() + 1);
+    toDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+  const msg = $('export-msg');
+  msg.className = 'muted';
+  msg.textContent = 'Making the video…';
+  $('export-btn').disabled = true;
+  try {
+    const res = await fetch(`${base()}/export`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'X-CSRF-Token': state.csrf, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: `${date}T${withSecs(from)}`, to: `${toDate}T${withSecs(to)}` }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      msg.className = 'bad-text';
+      msg.textContent = body.error || `Export failed (${res.status})`;
+      return;
+    }
+    const note = body.sourcesVerified
+      ? 'Every source clip matched its recorded hash.'
+      : 'Some source clips had no hash yet or did not match; see the report.';
+    msg.replaceChildren(
+      `Ready: ${fmtSize(body.sizeBytes)}. ${note} `,
+      el('a', { href: `/api/exports/${encodeURIComponent(body.file)}`, text: 'Download video' }),
+      el('a', { href: `/api/exports/${encodeURIComponent(body.report)}`, text: 'Download report' }),
+    );
+  } catch (e) {
+    msg.className = 'bad-text';
+    msg.textContent = `Export failed: ${e.message}`;
+  } finally {
+    $('export-btn').disabled = false;
+  }
+}
+
+async function verifyDay() {
+  const date = $('date').value;
+  if (!date) return;
+  const msg = $('verify-msg');
+  msg.className = 'muted';
+  msg.textContent = 'Checking every clip…';
+  $('verify-btn').disabled = true;
+  try {
+    const r = await api(`${base()}/verify?date=${encodeURIComponent(date)}`);
+    const parts = [`${r.matching} clips match their recorded hash`];
+    if (r.changed) parts.push(`${r.changed} changed`);
+    if (r.missing) parts.push(`${r.missing} missing`);
+    if (r.notHashed) parts.push(`${r.notHashed} not hashed yet`);
+    const broken = r.folders.filter((f) => !f.chainIntact).map((f) => f.problem);
+    msg.className = r.ok ? 'muted' : 'bad-text';
+    msg.textContent = `${r.ok ? 'Footage looks untouched' : 'Footage was changed'}: ${parts.join(', ')}.${broken.length ? ` ${broken.join(' ')}` : ''}`;
+  } catch (e) {
+    msg.className = 'bad-text';
+    msg.textContent = `Couldn't check: ${e.message}`;
+  } finally {
+    $('verify-btn').disabled = false;
+  }
+}
+
+// ---------- arm and disarm ----------
+
+function renderArm(alerts) {
+  const btn = $('arm');
+  btn.hidden = !(alerts.enabled && alerts.onMotion && alerts.services.length);
+  btn.setAttribute('aria-pressed', String(alerts.armed));
+  btn.textContent = alerts.armed ? 'Motion alerts on' : 'Motion alerts paused';
+  btn.title = alerts.armed ? 'Click to pause motion alerts (recording carries on)' : 'Click to turn motion alerts back on';
+}
+
+async function toggleArm() {
+  const armed = $('arm').getAttribute('aria-pressed') === 'true';
+  $('arm').disabled = true;
+  try {
+    const r = await api(`/api/alerts/${armed ? 'disarm' : 'arm'}`, { method: 'POST' });
+    if (r.warning) alert(`Changed until the next restart: ${r.warning}`);
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    $('arm').disabled = false;
+    refreshHealth();
+  }
 }
 
 // Keep playing into the next clip.
@@ -305,18 +438,20 @@ function ago(iso) {
 function renderHealth(h) {
   const s = h.storage;
   $('disk').textContent = !s.ready
-    ? 'Recording drive not mounted'
+    ? (s.mustBeEncrypted ? 'Recording drive not mounted or not encrypted' : 'Recording drive not mounted')
     : (s.freePercent == null ? '' : `Disk ${s.freePercent}% free`);
   $('health-sum').className = `status ${h.ok ? 'RECORDING' : 'NO_STORAGE'}`;
   $('health-sum').textContent = h.ok ? 'All good' : 'Needs attention';
 
   const rows = h.cameras.map((c) => {
-    const state = !c.wanted ? 'Stopped on purpose' : (c.problem || statusText[c.status] || c.status);
+    const state = c.note || (!c.wanted ? 'Stopped on purpose' : (c.problem || statusText[c.status] || c.status));
     const facts = [
       `last video ${ago(c.lastWrite)}`,
       `${c.clipsToday} clips today (${fmtSize(c.bytesToday)})`,
       `${c.restarts} restart${c.restarts === 1 ? '' : 's'}`,
     ];
+    if (c.schedule) facts.push(`records ${c.schedule}`);
+    if (c.audio) facts.push('with sound');
     const li = el('li', { class: c.ok ? '' : 'bad' },
       el('span', { class: `dot ${c.status}` }),
       el('strong', { text: c.name }),
@@ -327,19 +462,33 @@ function renderHealth(h) {
     }
     return li;
   });
+  const enc = s.encrypted === true ? 'encrypted' : (s.encrypted === false ? 'not encrypted' : 'encryption unknown');
   const space = s.freeBytes != null ? `${fmtSize(s.freeBytes)} free of ${fmtSize(s.totalBytes)} (${s.freePercent}%)` : 'size unknown';
   rows.push(el('li', { class: s.ready && !s.low ? '' : 'bad' },
     el('span', { class: `dot ${s.ready && !s.low ? 'RECORDING' : 'NO_STORAGE'}` }),
     el('strong', { text: 'Drive' }),
-    el('span', { text: !s.ready ? 'Not mounted' : (s.low ? 'Nearly full' : 'OK') }),
-    el('span', { class: 'muted', text: `${s.path} · ${space}` })));
+    el('span', { text: !s.ready ? (s.mustBeEncrypted ? 'Not mounted or not encrypted' : 'Not mounted') : (s.low ? 'Nearly full' : 'OK') }),
+    el('span', { class: 'muted', text: `${s.path} · ${space} · ${enc}` })));
+  const b = h.backup;
+  if (b.enabled) {
+    const bad = b.lastError && (!b.lastUpload || b.lastErrorAt > b.lastUpload);
+    const li = el('li', { class: bad ? 'bad' : '' },
+      el('span', { class: `dot ${bad ? 'NO_STORAGE' : 'RECORDING'}` }),
+      el('strong', { text: 'Backup' }),
+      el('span', { text: bad ? 'Uploads failing' : 'OK' }),
+      el('span', { class: 'muted', text: `${b.remote} · ${b.uploaded} uploaded since start · last ${ago(b.lastUpload)} · ${b.queued} waiting` }));
+    if (b.lastError) li.append(el('span', { class: 'err', text: `Last error ${ago(b.lastErrorAt)}: ${b.lastError}` }));
+    rows.push(li);
+  }
   $('health-list').replaceChildren(...rows);
+  renderArm(h.alerts);
 
   const a = h.alerts;
   const services = a.services.map((x) => (x === 'telegram' ? 'Telegram' : 'ntfy')).join(' and ');
   let text;
   if (!a.services.length) text = 'Alerts aren\'t set up. See the README to add Telegram or ntfy.';
   else if (!a.enabled) text = `Alerts are off (${services} is set up; turn on alerts.enabled to use it).`;
+  else if (!a.armed) text = `Motion alerts are paused (${services}); camera and drive alerts still go out.`;
   else text = `Alerts on, via ${services}${a.motionHours ? `; motion alerts ${a.motionHours}` : ''}. Last sent ${ago(a.lastSent)}.`;
   if (a.lastError) text += ` Last failure ${ago(a.lastErrorAt)}: ${a.lastError}`;
   $('alerts-msg').textContent = text;
@@ -387,6 +536,12 @@ async function init() {
   $('timeline').addEventListener('click', playFromTimeline);
   $('player').addEventListener('ended', playNext);
   $('test-alert').addEventListener('click', sendTestAlert);
+  $('arm').addEventListener('click', toggleArm);
+  $('timeline').addEventListener('mousemove', showPreview);
+  $('timeline').addEventListener('mouseleave', () => { $('preview').hidden = true; });
+  $('export-form').addEventListener('submit', makeExport);
+  $('verify-btn').addEventListener('click', verifyDay);
+  $('date').addEventListener('change', () => { $('export-msg').textContent = ''; $('verify-msg').textContent = ''; });
   $('player').addEventListener('timeupdate', () => {
     const seg = state.segments.find((s) => s.file === state.playing);
     if (seg) showCursor(secondsOfDay(seg.start) + $('player').currentTime);

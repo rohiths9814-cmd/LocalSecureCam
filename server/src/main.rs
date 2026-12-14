@@ -9,6 +9,8 @@ mod alerts;
 mod auth;
 mod camera;
 mod config;
+mod export;
+mod finisher;
 mod health;
 mod library;
 mod motion;
@@ -131,6 +133,19 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
         None => " (no mount check)".into(),
     };
     println!("Recordings:  {}{mounted}", cfg.recordings_dir.display());
+    let enc = match storage::encrypted_path(cfg) {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "can't tell",
+    };
+    println!(
+        "Encrypted:   {enc}{}",
+        if cfg.require_encryption {
+            " (required: nothing records unless it's encrypted)"
+        } else {
+            ""
+        }
+    );
     println!(
         "Keep:        {} days, and at least {}% free",
         cfg.retention.keep_days, cfg.retention.min_free_percent
@@ -146,9 +161,14 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
             .keep_days
             .map(|d| format!(", keep {d} days"))
             .unwrap_or_default();
-        let start = if c.autostart { "" } else { ", starts stopped" };
+        let start = match &c.record_hours {
+            Some(h) => format!(", records {h}"),
+            None if c.autostart => String::new(),
+            None => ", starts stopped".into(),
+        };
+        let audio = if c.audio { ", with sound" } else { "" };
         println!(
-            "  {:<10} {:<16} {}  ({motion}{keep}{start})",
+            "  {:<10} {:<16} {}  ({motion}{keep}{start}{audio})",
             c.id,
             c.display_name(),
             camera::redact(&c.url)
@@ -184,6 +204,28 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
             if a.on_storage { "yes" } else { "no" },
         );
     }
+    let b = &cfg.backup;
+    if b.enabled {
+        println!(
+            "Backup:      to {} ({}, remote kept {} days)",
+            b.remote,
+            if b.motion_only {
+                "clips with motion"
+            } else {
+                "every clip"
+            },
+            b.remote_keep_days
+        );
+        if !b.rclone.is_file() {
+            println!(
+                "             rclone isn't at {}: install it first",
+                b.rclone.display()
+            );
+        }
+    } else {
+        println!("Backup:      off");
+    }
+    println!("State:       {}", cfg.state_dir().display());
 }
 
 async fn test_alert(cfg: Arc<Config>, camera_id: Option<String>) {
@@ -209,7 +251,10 @@ async fn test_alert(cfg: Arc<Config>, camera_id: Option<String>) {
 
 async fn run(cfg: Arc<Config>) {
     let alerts = alerts::Alerts::new(cfg.clone());
+    let finisher = finisher::Finisher::new(cfg.clone());
     let app = Arc::new(web::App {
+        finisher: finisher.clone(),
+        exporter: export::Exporter::new(),
         cameras: cfg.cameras.iter().cloned().map(Camera::new).collect(),
         auth: auth::Auth::new(cfg.auth.clone()),
         cfg: cfg.clone(),
@@ -225,10 +270,19 @@ async fn run(cfg: Arc<Config>) {
             cam.clone(),
             alerts.clone(),
         )));
-        if cam.cfg.autostart {
+        // Cameras with recording hours follow their schedule instead of autostart.
+        if cfg.record_hours(&cam.cfg).is_none() && cam.cfg.autostart {
             cam.start();
         }
     }
+    if !alerts.armed() {
+        tracing::info!("motion alerts are disarmed");
+    }
+    workers.push(tokio::spawn(run_schedules(
+        cfg.clone(),
+        app.cameras.clone(),
+    )));
+    workers.push(tokio::spawn(finisher.run(app.cameras.clone())));
     if cfg.alerts.enabled {
         tracing::info!("alerts on, via {}", alerts.services().join(" and "));
         workers.push(tokio::spawn(alerts.clone().watch(app.cameras.clone())));
@@ -258,7 +312,11 @@ async fn run(cfg: Arc<Config>) {
             loop {
                 tick.tick().await;
                 let cfg = cfg.clone();
-                let _ = tokio::task::spawn_blocking(move || storage::cleanup(&cfg)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    storage::cleanup(&cfg);
+                    export::cleanup(&cfg);
+                })
+                .await;
             }
         });
     }
@@ -298,6 +356,38 @@ async fn run(cfg: Arc<Config>) {
     .await;
     for w in workers {
         w.abort();
+    }
+}
+
+/// Starts and stops cameras that have recording hours. It only acts when a
+/// window opens or closes, so a manual start or stop in between is kept.
+async fn run_schedules(cfg: Arc<Config>, cameras: Vec<Arc<Camera>>) {
+    let scheduled: Vec<_> = cameras
+        .iter()
+        .filter_map(|c| cfg.record_hours(&c.cfg).map(|h| (c.clone(), h)))
+        .collect();
+    if scheduled.is_empty() {
+        return;
+    }
+    let mut was_inside: Vec<Option<bool>> = vec![None; scheduled.len()];
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tick.tick().await;
+        let now = chrono::Local::now().time();
+        for (i, (cam, hours)) in scheduled.iter().enumerate() {
+            let inside = hours.contains(now);
+            if was_inside[i] == Some(inside) {
+                continue;
+            }
+            was_inside[i] = Some(inside);
+            if inside {
+                tracing::info!("[{}] recording hours started", cam.id());
+                cam.start();
+            } else {
+                tracing::info!("[{}] recording hours ended", cam.id());
+                cam.stop();
+            }
+        }
     }
 }
 

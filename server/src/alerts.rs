@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -63,6 +64,34 @@ pub struct Alerts {
     last_motion: Mutex<HashMap<String, Instant>>,
     last_test: Mutex<Option<Instant>>,
     log: Mutex<AlertLog>,
+    /// Disarmed means no motion alerts (recording carries on). Saved across restarts.
+    armed: AtomicBool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedState {
+    armed: bool,
+}
+
+fn state_file(cfg: &Config) -> PathBuf {
+    cfg.state_dir().join("state.json")
+}
+
+fn load_armed(cfg: &Config) -> bool {
+    std::fs::read_to_string(state_file(cfg))
+        .ok()
+        .and_then(|s| serde_json::from_str::<SavedState>(&s).ok())
+        .is_none_or(|s| s.armed)
+}
+
+fn save_armed(cfg: &Config, armed: bool) -> std::io::Result<()> {
+    let path = state_file(cfg);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(&SavedState { armed })?)?;
+    std::fs::rename(&tmp, &path)
 }
 
 impl Alerts {
@@ -82,12 +111,13 @@ impl Alerts {
             (None, None)
         };
         let alerts = Arc::new(Alerts {
-            cfg,
             tx,
             client,
             last_motion: Mutex::new(HashMap::new()),
             last_test: Mutex::new(None),
             log: Mutex::new(AlertLog::default()),
+            armed: AtomicBool::new(load_armed(&cfg)),
+            cfg,
         });
         if let Some(mut rx) = rx {
             let a = alerts.clone();
@@ -120,6 +150,25 @@ impl Alerts {
         v
     }
 
+    pub fn armed(&self) -> bool {
+        self.armed.load(Ordering::SeqCst)
+    }
+
+    /// Arms or disarms motion alerts and saves the choice. If the state folder
+    /// can't be written, the change still applies until the next restart.
+    pub fn set_armed(&self, armed: bool) -> Result<(), String> {
+        self.armed.store(armed, Ordering::SeqCst);
+        tracing::info!("motion alerts {}", if armed { "armed" } else { "disarmed" });
+        save_armed(&self.cfg, armed).map_err(|e| {
+            let msg = format!(
+                "couldn't save the armed state in {}: {e}",
+                self.cfg.state_dir().display()
+            );
+            tracing::warn!("{msg}");
+            msg
+        })
+    }
+
     pub fn log(&self) -> AlertLog {
         self.log.lock().unwrap().clone()
     }
@@ -136,7 +185,7 @@ impl Alerts {
     /// Called when a new motion event starts.
     pub fn motion(&self, cam: &Camera, at: NaiveDateTime, score: f64) {
         let a = &self.cfg.alerts;
-        if !a.enabled || !a.on_motion || !cam.cfg.motion_alerts {
+        if !a.enabled || !a.on_motion || !cam.cfg.motion_alerts || !self.armed() {
             return;
         }
         if let Some(h) = Hours::parse(&a.motion_hours)

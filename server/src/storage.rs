@@ -28,10 +28,46 @@ pub fn is_mount_point(path: &Path) -> bool {
 
 /// Is it safe to write recordings right now?
 pub fn storage_ready(cfg: &Config) -> bool {
-    match &cfg.require_mount {
+    let mounted = match &cfg.require_mount {
         Some(m) => is_mount_point(m),
         None => true,
+    };
+    mounted && (!cfg.require_encryption || encrypted_path(cfg) == Some(true))
+}
+
+/// The folder whose drive is checked for encryption.
+pub fn encrypted_path(cfg: &Config) -> Option<bool> {
+    // The nearest folder that exists (the recordings folder may not yet).
+    let p = cfg.recordings_dir.ancestors().find(|a| a.exists())?;
+    is_encrypted(p)
+}
+
+/// Is `path` on a LUKS / dm-crypt drive? None when it can't be told.
+/// Follows the device-mapper chain (an LVM volume inside LUKS counts too).
+pub fn is_encrypted(path: &Path) -> Option<bool> {
+    let dev = std::fs::metadata(path).ok()?.dev();
+    let (major, minor) = (libc::major(dev), libc::minor(dev));
+    Some(dm_is_crypt(&format!("{major}:{minor}"), 0))
+}
+
+fn dm_is_crypt(majmin: &str, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
     }
+    let base = Path::new("/sys/dev/block").join(majmin);
+    if let Ok(uuid) = std::fs::read_to_string(base.join("dm/uuid"))
+        && uuid.starts_with("CRYPT-")
+    {
+        return true;
+    }
+    // Check the devices underneath (e.g. LVM on top of LUKS).
+    let Ok(slaves) = std::fs::read_dir(base.join("slaves")) else {
+        return false;
+    };
+    slaves.flatten().any(|s| {
+        std::fs::read_to_string(s.path().join("dev"))
+            .is_ok_and(|d| dm_is_crypt(d.trim(), depth + 1))
+    })
 }
 
 /// Free and total bytes on the drive holding `path`.

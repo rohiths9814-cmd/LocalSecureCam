@@ -16,6 +16,7 @@
     <h1>LocalSecureCam</h1>
     <span id="disk" class="muted"></span>
     <div class="spacer"></div>
+    <button id="arm" class="ghost" type="button" hidden aria-pressed="true"></button>
     <button id="logout" class="ghost" type="button">Sign out</button>
   </header>
 
@@ -27,6 +28,7 @@
         <h2>Live</h2>
         <span id="status" class="status"></span>
         <span id="last-motion" class="muted"></span>
+        <span id="schedule" class="muted"></span>
         <div class="spacer"></div>
         <button id="toggle-rec" type="button"></button>
       </div>
@@ -45,12 +47,24 @@
            title="Click a time to play from there">
         <div id="timeline-bars" class="bars"></div>
         <div id="timeline-hours" class="hours"></div>
+        <div id="preview" class="preview" hidden><img id="preview-img" alt=""><span id="preview-time"></span></div>
       </div>
       <p class="legend muted"><span class="key rec"></span> recorded <span class="key motion"></span> motion</p>
       <video id="player" controls playsinline preload="metadata"></video>
       <p id="now-playing" class="muted"></p>
       <ul id="clips" class="clips"></ul>
       <p id="clips-msg" class="muted"></p>
+
+      <form id="export-form" class="export-row">
+        <strong>Export</strong>
+        <label>From <input type="time" id="export-from" step="1" required></label>
+        <label>to <input type="time" id="export-to" step="1" required></label>
+        <button id="export-btn" type="submit">Make one video</button>
+        <div class="spacer"></div>
+        <button id="verify-btn" class="ghost" type="button">Check this day's footage</button>
+      </form>
+      <p id="export-msg" class="muted" aria-live="polite"></p>
+      <p id="verify-msg" class="muted" aria-live="polite"></p>
     </section>
 
     <section class="card">

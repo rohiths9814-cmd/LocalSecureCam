@@ -343,12 +343,10 @@ fn record_command(
         .map(String::from),
     );
     args.extend(["-i".into(), cam.url.clone()]);
+    let streams = stream_args(cam);
+    args.extend(streams.clone());
     args.extend(
         [
-            "-map",
-            "0:v:0",
-            "-c:v",
-            "copy",
             "-movflags",
             "+frag_keyframe+empty_moov",
             "-f",
@@ -374,7 +372,8 @@ fn record_command(
     );
 
     if let Some(live) = live {
-        args.extend(["-map", "0:v:0", "-c:v", "copy", "-f", "hls"].map(String::from));
+        args.extend(streams);
+        args.extend(["-f".into(), "hls".into()]);
         args.extend(["-hls_time".into(), cfg.live.segment_seconds.to_string()]);
         args.extend(
             [
@@ -399,6 +398,22 @@ fn record_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     cmd
+}
+
+/// Which streams to keep: the video as-is, plus the sound converted to AAC
+/// when `audio = true` (camera audio is often G.711, which MP4 can't hold).
+/// The `?` keeps a camera without a microphone working.
+fn stream_args(cam: &CameraConfig) -> Vec<String> {
+    let mut a: Vec<String> = ["-map", "0:v:0", "-c:v", "copy"].map(String::from).to_vec();
+    if cam.audio {
+        a.extend(
+            [
+                "-map", "0:a:0?", "-c:a", "aac", "-b:a", "64k", "-ar", "16000",
+            ]
+            .map(String::from),
+        );
+    }
+    a
 }
 
 enum Ended {
@@ -428,7 +443,7 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
         if !storage_ready(&cfg) {
             if !warned_storage {
                 tracing::error!(
-                    "[{id}] recordings drive is not mounted; not recording until it is"
+                    "[{id}] recordings drive isn't ready (not mounted, or not encrypted while require_encryption is on); not recording until it is"
                 );
                 warned_storage = true;
             }
