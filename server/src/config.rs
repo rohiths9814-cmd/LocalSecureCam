@@ -314,6 +314,8 @@ pub struct BackupConfig {
     pub remote_keep_days: u32,
     /// Copy only clips from these hours, e.g. "18:00-06:00". Empty = any time.
     pub hours: String,
+    /// Delete a clip from the Pi once it has been uploaded, to free space.
+    pub delete_after_backup: bool,
 }
 
 impl Default for BackupConfig {
@@ -326,6 +328,7 @@ impl Default for BackupConfig {
             bandwidth_limit: String::new(),
             remote_keep_days: 30,
             hours: String::new(),
+            delete_after_backup: false,
         }
     }
 }
