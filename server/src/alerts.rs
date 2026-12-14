@@ -881,6 +881,10 @@ pub async fn snapshot(ffmpeg: &Path, src: &SnapshotFrom) -> Result<Vec<u8>, Stri
         Some(seg) => args.extend(["-i".into(), seg.to_string_lossy().into_owned()]),
         None => {
             args.extend(camera::input_args(&src.url));
+            // A camera stream starts mid-picture, so the first frame decoded is
+            // usually a grey smear (H.265 reports "Could not find ref"). Waiting
+            // for the next keyframe gives a whole picture.
+            args.extend(["-skip_frame".into(), "nokey".into()]);
             args.extend(["-i".into(), src.url.clone()]);
         }
     }
