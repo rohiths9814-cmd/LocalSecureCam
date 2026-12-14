@@ -459,7 +459,7 @@ function renderArm(alerts) {
   const btn = $('arm');
   btn.hidden = !(alerts.enabled && alerts.onMotion && alerts.services.length);
   btn.setAttribute('aria-pressed', String(alerts.armed));
-  btn.textContent = alerts.armed ? 'Motion alerts on' : 'Motion alerts paused';
+  btn.textContent = !alerts.armed ? 'Motion alerts paused' : alerts.home ? 'Motion alerts on (paused, you\'re home)' : 'Motion alerts on';
   btn.title = alerts.armed ? 'Click to pause motion alerts (recording carries on)' : 'Click to turn motion alerts back on';
 }
 
@@ -544,11 +544,12 @@ function renderHealth(h) {
   renderArm(h.alerts);
 
   const a = h.alerts;
-  const services = a.services.map((x) => (x === 'telegram' ? 'Telegram' : 'ntfy')).join(' and ');
+  const services = a.services.map((x) => ({ telegram: 'Telegram', ntfy: 'ntfy', app: 'the phone app' })[x] || x).join(' and ');
   let text;
   if (!a.services.length) text = 'Alerts aren\'t set up. See the README to add Telegram or ntfy.';
   else if (!a.enabled) text = `Alerts are off (${services} is set up; turn on alerts.enabled to use it).`;
   else if (!a.armed) text = `Motion alerts are paused (${services}); camera and drive alerts still go out.`;
+  else if (a.home) text = `You're home, so motion and person alerts are paused (${services}); camera and drive alerts still go out.`;
   else text = `Alerts on, via ${services}${a.motionHours ? `; motion alerts ${a.motionHours}` : ''}. Last sent ${ago(a.lastSent)}.`;
   if (a.lastError) text += ` Last failure ${ago(a.lastErrorAt)}: ${a.lastError}`;
   $('alerts-msg').textContent = text;

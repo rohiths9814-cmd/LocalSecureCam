@@ -157,7 +157,7 @@ class HealthView extends StatelessWidget {
             title: 'Alerts',
             subtitle: a['enabled'] != true
                 ? 'Off'
-                : '${a['armed'] == true ? 'Motion alerts on' : 'Motion alerts paused'} · last sent ${ago(a['lastSent'] as String?)}',
+                : '${a['armed'] != true ? 'Motion alerts paused' : a['home'] == true ? 'Paused while you\'re home' : 'Motion alerts on'} · last sent ${ago(a['lastSent'] as String?)}',
           ),
         ],
       ),
