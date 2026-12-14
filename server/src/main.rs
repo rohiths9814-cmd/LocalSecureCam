@@ -207,15 +207,29 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
     let b = &cfg.backup;
     if b.enabled {
         println!(
-            "Backup:      to {} ({}, remote kept {} days)",
+            "Backup:      to {} ({}, {}, remote kept {} days)",
             b.remote,
             if b.motion_only {
                 "clips with motion"
             } else {
                 "every clip"
             },
+            if b.hours.trim().is_empty() {
+                "any time".to_string()
+            } else {
+                b.hours.clone()
+            },
             b.remote_keep_days
         );
+        let skipped: Vec<&str> = cfg
+            .cameras
+            .iter()
+            .filter(|c| c.enabled && !c.backup)
+            .map(|c| c.id.as_str())
+            .collect();
+        if !skipped.is_empty() {
+            println!("             not backed up: {}", skipped.join(", "));
+        }
         if !b.rclone.is_file() {
             println!(
                 "             rclone isn't at {}: install it first",
@@ -232,7 +246,7 @@ async fn test_alert(cfg: Arc<Config>, camera_id: Option<String>) {
     let alerts = alerts::Alerts::new(cfg.clone());
     let cam = match camera_id {
         Some(id) => match cfg.cameras.iter().find(|c| c.id == id) {
-            Some(c) => Some(Camera::new(c.clone())),
+            Some(c) => Some(Camera::new(c.clone(), c.audio)),
             None => {
                 eprintln!("No camera with id {id:?} in the config.");
                 std::process::exit(1);
@@ -255,7 +269,11 @@ async fn run(cfg: Arc<Config>) {
     let app = Arc::new(web::App {
         finisher: finisher.clone(),
         exporter: export::Exporter::new(),
-        cameras: cfg.cameras.iter().cloned().map(Camera::new).collect(),
+        cameras: cfg
+            .cameras
+            .iter()
+            .map(|c| Camera::new(c.clone(), camera::initial_audio(&cfg, c)))
+            .collect(),
         auth: auth::Auth::new(cfg.auth.clone()),
         cfg: cfg.clone(),
         alerts: alerts.clone(),

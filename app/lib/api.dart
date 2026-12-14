@@ -23,7 +23,8 @@ class Camera {
         enabled = j['enabled'] as bool,
         live = j['live'] as bool,
         lastMotion = j['lastMotion'] as String?,
-        schedule = j['schedule'] as String?;
+        schedule = j['schedule'] as String?,
+        audio = (j['audio'] as bool?) ?? false;
   final String id;
   final String name;
   final String status;
@@ -31,6 +32,7 @@ class Camera {
   final bool live;
   final String? lastMotion;
   final String? schedule;
+  final bool audio;
 }
 
 class Clip {
@@ -173,6 +175,13 @@ class Api {
     return _check(res);
   }
 
+  Future<dynamic> _delete(String path) async {
+    final res = await _client
+        .delete(uri(path), headers: {...mediaHeaders, 'X-CSRF-Token': _csrf ?? ''})
+        .timeout(const Duration(seconds: 30));
+    return _check(res);
+  }
+
   String _cam(String id) => '/api/cameras/${Uri.encodeComponent(id)}';
 
   Future<List<Camera>> cameras() async => ((await _get('/api/cameras')) as List)
@@ -190,6 +199,10 @@ class Api {
           .map((j) => Clip.fromJson(j as Map<String, dynamic>))
           .toList();
 
+  /// Deletes one finished clip and its thumbnail for good.
+  Future<void> deleteClip(String id, String file) =>
+      _delete('${_cam(id)}/recordings/${Uri.encodeComponent(file)}');
+
   Uri liveUri(String id) => uri('${_cam(id)}/live/index.m3u8');
   Uri clipUri(String id, String file) =>
       uri('${_cam(id)}/recordings/${Uri.encodeComponent(file)}');
@@ -198,6 +211,13 @@ class Api {
 
   Future<Map<String, dynamic>> health() async =>
       (await _get('/api/health')) as Map<String, dynamic>;
+
+  /// Turns sound recording on or off for a camera. Returns a warning if the
+  /// server couldn't save the choice.
+  Future<String?> setAudio(String id, bool on) async {
+    final r = await _post('${_cam(id)}/audio', {'on': on}) as Map<String, dynamic>;
+    return r['warning'] as String?;
+  }
 
   /// Returns a warning if the server couldn't save the choice.
   Future<String?> setArmed(bool armed) async {

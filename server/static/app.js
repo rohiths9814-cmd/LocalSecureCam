@@ -94,6 +94,12 @@ function renderCameraHeader() {
   btn.textContent = c.enabled ? 'Stop recording' : 'Start recording';
   btn.className = c.enabled ? 'danger' : '';
   $('schedule').textContent = c.schedule ? `Records ${c.schedule}` : '';
+  const snd = $('toggle-audio');
+  snd.setAttribute('aria-pressed', String(c.audio));
+  snd.textContent = c.audio ? 'Sound on' : 'Sound off';
+  snd.title = c.audio
+    ? 'Click to stop recording sound. The current clip ends and a new one starts.'
+    : 'Click to record sound too, if the camera has a microphone. The current clip ends and a new one starts.';
   $('last-motion').textContent = c.motionEnabled
     ? (c.lastMotion ? `Last motion ${c.lastMotion.slice(0, 10) === todayStr() ? hhmm(c.lastMotion) : c.lastMotion.replace('T', ' ').slice(0, 16)}` : 'No motion yet')
     : '';
@@ -123,6 +129,24 @@ async function toggleRecording() {
     alert(e.message);
   }
   $('toggle-rec').disabled = false;
+  refreshCameras();
+}
+
+async function toggleAudio() {
+  const c = camera();
+  if (!c) return;
+  $('toggle-audio').disabled = true;
+  try {
+    const r = await api(`${base()}/audio`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on: !c.audio }),
+    });
+    if (r && r.warning) alert(`Changed, but ${r.warning}.`);
+  } catch (e) {
+    alert(e.message);
+  }
+  $('toggle-audio').disabled = false;
   refreshCameras();
 }
 
@@ -260,10 +284,37 @@ function renderClips() {
         el('button', { type: 'button', text: `${hhmm(s.start)}–${hhmm(s.end)}`, onclick: () => playSegment(s, 0) }),
         s.motion ? el('span', { class: 'badge', text: 'Motion' }) : '',
         el('span', { class: 'size', text: fmtSize(s.sizeBytes) }),
-        el('a', { href: `${base()}/recordings/${encodeURIComponent(s.file)}?download=1`, text: 'Download' }))
+        el('a', { href: `${base()}/recordings/${encodeURIComponent(s.file)}?download=1`, text: 'Download' }),
+        el('button', { type: 'button', class: 'delete', text: 'Delete', onclick: () => deleteClip(s) }))
     )
   );
   $('clips-msg').textContent = list.length ? '' : (onlyMotion ? 'No motion on this day.' : 'No recordings on this day.');
+}
+
+async function deleteClip(seg) {
+  const when = `${hhmm(seg.start)}–${hhmm(seg.end)}`;
+  if (!confirm(`Delete the ${when} clip? This can't be undone.`)) return;
+  const res = await fetch(`${base()}/recordings/${encodeURIComponent(seg.file)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+    headers: { 'X-CSRF-Token': state.csrf },
+  }).catch(() => null);
+  if (res && res.status === 401) {
+    location.href = '/login';
+    return;
+  }
+  if (!res || !res.ok) {
+    const body = res ? await res.json().catch(() => ({})) : {};
+    alert(`Couldn't delete the clip: ${body.error || "the server didn't answer"}.`);
+    return;
+  }
+  if (state.playing === seg.file) {
+    const player = $('player');
+    player.removeAttribute('src');
+    player.load();
+    state.playing = null;
+  }
+  await loadDay();
 }
 
 function playSegment(seg, offset) {
@@ -382,6 +433,7 @@ async function verifyDay() {
     if (r.changed) parts.push(`${r.changed} changed`);
     if (r.missing) parts.push(`${r.missing} missing`);
     if (r.notHashed) parts.push(`${r.notHashed} not hashed yet`);
+    if (r.deleted) parts.push(`${r.deleted} deleted from the app`);
     const broken = r.folders.filter((f) => !f.chainIntact).map((f) => f.problem);
     msg.className = r.ok ? 'muted' : 'bad-text';
     msg.textContent = `${r.ok ? 'Footage looks untouched' : 'Footage was changed'}: ${parts.join(', ')}.${broken.length ? ` ${broken.join(' ')}` : ''}`;
@@ -531,6 +583,7 @@ async function init() {
     try { await api('/logout', { method: 'POST' }); } finally { location.href = '/login'; }
   });
   $('toggle-rec').addEventListener('click', toggleRecording);
+  $('toggle-audio').addEventListener('click', toggleAudio);
   $('date').addEventListener('change', loadDay);
   $('motion-only').addEventListener('change', renderClips);
   $('timeline').addEventListener('click', playFromTimeline);

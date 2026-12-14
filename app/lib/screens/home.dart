@@ -126,6 +126,24 @@ class _HomeScreenState extends State<HomeScreen> {
     _refresh();
   }
 
+  Future<void> _toggleAudio(Camera c) async {
+    try {
+      final warning = await widget.api.setAudio(c.id, !c.audio);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(warning != null
+              ? 'Changed until the recorder restarts: $warning'
+              : 'Sound ${c.audio ? 'off' : 'on'} for ${c.name}. A new clip starts now.'),
+        ));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      }
+    }
+    _refresh();
+  }
+
   Widget _cameraList() {
     if (_cameras.isEmpty) {
       return Center(child: Text(_error ?? 'Loading…'));
@@ -145,6 +163,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 subtitle: Text([
                   statusText[c.status] ?? c.status,
                   if (c.schedule != null) 'records ${c.schedule}',
+                  if (c.audio) 'with sound',
                   if (c.lastMotion != null) 'motion ${c.lastMotion!.replaceFirst('T', ' ').substring(0, 16)}',
                 ].join(' · ')),
                 onTap: () => Navigator.of(context).push(MaterialPageRoute(
@@ -153,6 +172,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 trailing: PopupMenuButton<String>(
                   onSelected: (v) {
                     if (v == 'rec') _toggleRecording(c);
+                    if (v == 'audio') _toggleAudio(c);
                     if (v == 'clips') {
                       Navigator.of(context).push(MaterialPageRoute(
                         builder: (_) => RecordingsScreen(api: widget.api, camera: c),
@@ -161,6 +181,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   },
                   itemBuilder: (_) => [
                     const PopupMenuItem(value: 'clips', child: Text('Recordings')),
+                    PopupMenuItem(
+                      value: 'audio',
+                      child: Text(c.audio ? 'Turn sound off' : 'Turn sound on'),
+                    ),
                     PopupMenuItem(
                       value: 'rec',
                       child: Text(c.enabled ? 'Stop recording' : 'Start recording'),

@@ -41,9 +41,13 @@ pub fn router(app: Shared) -> Router {
         .route("/api/cameras", get(list_cameras))
         .route("/api/cameras/{id}/start", post(start_camera))
         .route("/api/cameras/{id}/stop", post(stop_camera))
+        .route("/api/cameras/{id}/audio", post(set_audio))
         .route("/api/cameras/{id}/dates", get(dates))
         .route("/api/cameras/{id}/recordings", get(recordings))
-        .route("/api/cameras/{id}/recordings/{file}", get(recording_file))
+        .route(
+            "/api/cameras/{id}/recordings/{file}",
+            get(recording_file).delete(delete_recording),
+        )
         .route("/api/cameras/{id}/events", get(events))
         .route("/api/cameras/{id}/live/{file}", get(live_file))
         .route("/api/cameras/{id}/thumbs/{file}", get(thumbnail))
@@ -424,8 +428,34 @@ fn camera_info(app: &App, c: &Camera) -> CameraInfo {
         motion_enabled: app.cfg.motion_on(&c.cfg),
         last_motion: c.last_motion(),
         schedule: c.cfg.record_hours.clone(),
-        audio: c.cfg.audio,
+        audio: c.audio(),
     }
+}
+
+#[derive(Deserialize)]
+struct AudioBody {
+    on: bool,
+}
+
+/// Turns a camera's sound recording on or off. Takes effect at once (the
+/// recording restarts) and is remembered across restarts.
+async fn set_audio(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<AudioBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let c = camera(&app, &id)?;
+    c.set_audio(body.on);
+    let warning = crate::camera::save_audio(&app.cfg, &id, body.on)
+        .err()
+        .map(|e| {
+            tracing::warn!("[{id}] couldn't save the sound setting: {e}");
+            format!(
+                "couldn't save the setting in {}, so it lasts until the app restarts",
+                app.cfg.state_dir().display()
+            )
+        });
+    Ok(Json(json!({ "audio": c.audio(), "warning": warning })))
 }
 
 async fn list_cameras(State(app): State<Shared>) -> Json<Vec<CameraInfo>> {
@@ -618,6 +648,50 @@ async fn recording_file(
     Ok(res)
 }
 
+/// Deletes one finished clip. The clip still being written is refused.
+async fn delete_recording(
+    State(app): State<Shared>,
+    Path((id, file)): Path<(String, String)>,
+    Extension(session): Extension<Session>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let c = camera(&app, &id)?;
+    let root = app.cfg.recordings_dir.clone();
+    let f = file.clone();
+    let by = session.username.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let path = library::find_segment(&root, c.id(), &f)
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "no such recording"))?;
+        let written_lately = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|age| age < std::time::Duration::from_secs(60));
+        if written_lately {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "this clip is still being recorded; try again once it has finished",
+            ));
+        }
+        crate::finisher::delete_clip(&path, &by).map_err(|e| {
+            tracing::warn!("couldn't delete {}: {e}", path.display());
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "couldn't delete the clip",
+            )
+        })
+    })
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "couldn't delete the clip",
+        )
+    })?;
+    result?;
+    tracing::info!("[{id}] {} deleted {file}", session.username);
+    Ok(Json(json!({ "deleted": file })))
+}
+
 async fn live_file(
     State(app): State<Shared>,
     Path((id, file)): Path<(String, String)>,
@@ -705,6 +779,7 @@ async fn verify(
         "changed": count(ClipState::Changed),
         "missing": count(ClipState::Missing),
         "notHashed": count(ClipState::NotHashed),
+        "deleted": count(ClipState::Deleted),
         "folders": folders,
     })))
 }

@@ -81,6 +81,9 @@ pub struct CameraConfig {
     /// Record only in these hours, e.g. "18:00-08:00". Empty means always.
     #[serde(default)]
     pub record_hours: Option<String>,
+    /// Copy this camera's clips to the backup remote (when backup is on).
+    #[serde(default = "yes")]
+    pub backup: bool,
 }
 
 impl CameraConfig {
@@ -309,6 +312,8 @@ pub struct BackupConfig {
     pub bandwidth_limit: String,
     /// Delete backed-up clips older than this from the remote (0 = keep forever).
     pub remote_keep_days: u32,
+    /// Copy only clips from these hours, e.g. "18:00-06:00". Empty = any time.
+    pub hours: String,
 }
 
 impl Default for BackupConfig {
@@ -320,6 +325,7 @@ impl Default for BackupConfig {
             motion_only: true,
             bandwidth_limit: String::new(),
             remote_keep_days: 30,
+            hours: String::new(),
         }
     }
 }
@@ -430,8 +436,8 @@ impl Config {
         if readable && any {
             tracing::warn!(
                 "{} has a camera password in it and any user on this machine can read it. \
-                 Move it to the env file (see README) or run: sudo chmod 640 {}",
-                path.display(),
+                 Move it to the env file (see README), or run ./scripts/restart.sh, \
+                 which lets only root and the service read it",
                 path.display()
             );
         }
@@ -506,6 +512,12 @@ impl Config {
                 "backup is enabled but backup.remote is empty (e.g. \"gdrive:LocalSecureCam\")"
                     .into(),
             );
+        }
+        if !self.backup.hours.trim().is_empty() && Hours::parse(&self.backup.hours).is_none() {
+            return Err(format!(
+                "backup.hours {:?} should look like \"18:00-06:00\"",
+                self.backup.hours
+            ));
         }
         if self.backup.remote.starts_with('-') || self.backup.bandwidth_limit.starts_with('-') {
             return Err("backup.remote and backup.bandwidth_limit can't start with '-'".into());

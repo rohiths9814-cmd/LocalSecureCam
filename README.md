@@ -43,7 +43,9 @@ cd LocalSecureCam
 
 The script installs ffmpeg and Rust, builds the server, copies the example settings to `/etc/localsecurecam/config.toml` and opens them in nano for your camera addresses, asks you to choose the dashboard password, checks the settings and starts the service as your user. The first build takes 15 to 30 minutes on a Pi. At the end it prints the dashboard address.
 
-To update later, run `git pull` and then `./scripts/install.sh` again. It keeps your settings and password, rebuilds and restarts the service.
+After you change the settings (`/etc/localsecurecam/config.toml` or `/etc/localsecurecam/env`), run `./scripts/restart.sh`. It checks the settings, sets up the service if it isn't there yet and restarts it, without rebuilding. If the settings have a mistake it shows the line and leaves the running service alone.
+
+To update the program itself, run `git pull` and then `./scripts/install.sh` again. It keeps your settings and password, rebuilds and restarts the service.
 
 ### The recording drive
 
@@ -61,7 +63,7 @@ Add a line to `/etc/fstab` with that UUID and type, for example:
 UUID=1234-ABCD  /mnt/cctv  ext4  defaults,nofail  0  2
 ```
 
-Then `sudo mount -a`, and run `./scripts/install.sh` again so it makes the recordings folder with the right owner. A drive formatted as ext4 works best; to encrypt it, see "Encrypting the drive" below.
+Then `sudo mount -a`, and run `./scripts/restart.sh` so it makes the recordings folder with the right owner. A drive formatted as ext4 works best; to encrypt it, see "Encrypting the drive" below.
 
 ### Step by step
 
@@ -172,6 +174,7 @@ How the evidence works:
 
 - About a minute after each clip is finished, its size and SHA-256 are written to `hashes.log` in the day folder. Each line also holds the hash of the line before it, so the lines form a chain.
 - If someone edits a clip, its hash no longer matches. If someone deletes a clip, the chain still lists it. If someone also deletes its line from `hashes.log`, the chain breaks at the next line.
+- Clips you delete with the Delete button (in the dashboard or the phone app) are noted in `deleted.log` in the day folder, with who deleted them and when. The check then shows them as deleted from the app rather than missing. The clip being recorded right now can't be deleted.
 - **Check this day's footage** re-hashes every clip and reports how many match, changed, are missing or aren't hashed yet (the clip being recorded).
 - The export report lists each source clip with its hash and whether it still matches, the day's last chain hash, and the SHA-256 of the exported file. Keep the report with the video; anyone can check the video later with `sha256sum`.
 
@@ -184,7 +187,7 @@ This shows footage wasn't changed after it was recorded. It can't stop someone w
 
 ## Sound
 
-Set `audio = true` on a camera that has a microphone. Sound is converted to AAC (64 kbit/s, 16 kHz), which costs a little CPU; video is still copied as-is. A camera without sound just records video. Recording sound may be restricted where you live, especially facing a street or a neighbour's property, so check the rules before turning it on.
+Turn sound on or off for each camera with the **Sound** button on the dashboard, or from the camera's menu in the phone app. The change applies straight away (the current clip ends and a new one starts) and is remembered across restarts, in `cameras.json` in the state folder. `audio = true` in the config sets where a camera starts before you've used the button. Sound is converted to AAC (64 kbit/s, 16 kHz), which costs a little CPU; video is still copied as-is. A camera without sound just records video. Recording sound may be restricted where you live, especially facing a street or a neighbour's property, so check the rules before turning it on.
 
 ## Off-site backup
 
@@ -210,7 +213,10 @@ Clips can be copied as they finish to Google Drive (or anything [rclone](https:/
    motion_only = true       # false copies every clip (a lot of upload)
    bandwidth_limit = "1M"   # keep some upload speed for everything else
    remote_keep_days = 30
+   hours = "18:00-06:00"    # only clips from these hours; leave out for any time
    ```
+
+   To leave a camera out of the backup, add `backup = false` to its `[[cameras]]` block.
 
 Uploads run one at a time; a failed upload is tried again 10 minutes later, and the last error shows on the Health panel. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.
 
@@ -265,7 +271,7 @@ What it protects, honestly: with the key file on the SD card, someone who takes 
 - **Behind a reverse proxy with HTTPS**: set `auth.secure_cookies = true`. The login lockout counts by client IP, which will be the proxy's address.
 - **ffmpeg version**: motion detection needs ffmpeg 4.1 or newer (Raspberry Pi OS Bullseye and later are fine).
 - **Per-camera settings**: `keep_days`, `motion`, `motion_threshold`, `motion_alerts`, `autostart`, `record_hours`, `audio` and `enabled` can be set on each `[[cameras]]` block. See `config.example.toml`.
-- **Adding a camera**: add a `[[cameras]]` block and run `sudo systemctl restart localsecurecam`. No rebuild is needed.
+- **Adding a camera**: add a `[[cameras]]` block and run `./scripts/restart.sh`. No rebuild is needed.
 - **Thumbnails and the hash chain** can be turned off with `recording.thumbnails = false` and `recording.hash_chain = false`.
 - Log detail: `LSC_LOG=debug` in the env file.
 
@@ -282,10 +288,12 @@ All `/api` routes need a signed-in session. Changing requests (`POST`) also need
 | POST | `/api/alerts/arm`, `/api/alerts/disarm` | Turn motion alerts on or pause them |
 | GET | `/api/cameras` | Cameras with status, live availability, last motion |
 | POST | `/api/cameras/{id}/start` | Start recording |
+| POST | `/api/cameras/{id}/audio` | Turn sound on or off, body `{"on": true}` |
 | POST | `/api/cameras/{id}/stop` | Stop recording |
 | GET | `/api/cameras/{id}/dates` | Days that have recordings |
 | GET | `/api/cameras/{id}/recordings?date=YYYY-MM-DD` | Clips for a day, with motion flags |
 | GET | `/api/cameras/{id}/recordings/{file}` | Play a clip (`?download=1` to download) |
+| DELETE | `/api/cameras/{id}/recordings/{file}` | Delete a finished clip and its thumbnail |
 | GET | `/api/cameras/{id}/events?date=YYYY-MM-DD` | Motion events for a day |
 | GET | `/api/cameras/{id}/live/index.m3u8` | Live HLS stream |
 | GET | `/api/cameras/{id}/thumbs/{file}` | Thumbnail (JPEG) of a clip |

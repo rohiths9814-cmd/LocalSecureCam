@@ -188,7 +188,7 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
         last_error_at: err_at,
         schedule,
         note,
-        audio: cam.cfg.audio,
+        audio: cam.audio(),
     }
 }
 
