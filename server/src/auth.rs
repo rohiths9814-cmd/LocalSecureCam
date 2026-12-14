@@ -288,7 +288,7 @@ fn temporary_password(username: &str) -> String {
 
 /// Constant-time comparison for tokens.
 /// Writes a file only its owner can read, replacing it in one step.
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {

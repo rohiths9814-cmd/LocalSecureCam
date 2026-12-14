@@ -144,7 +144,7 @@ When you run `check-config` or `test-alert` by hand, load the env file first: `s
 
 ## Phone alerts
 
-Set up either service (or both), set `enabled = true` under `[alerts]`, and restart the service.
+Set up any of these services: ntfy, Telegram, or alerts in the LocalSecureCam app (see below), set `enabled = true` under `[alerts]`, and restart the service.
 
 - **ntfy** (simplest): install the ntfy app, subscribe to a topic with a long random name, and set `url = "https://ntfy.sh/<that-topic>"` under `[alerts.ntfy]`. Anyone who knows the topic name can read it, so make it hard to guess, or use your own ntfy server with a `token`.
 - **Telegram**: create a bot with @BotFather and copy its token into the env file as `TELEGRAM_BOT_TOKEN`. Send your bot a message, then open `https://api.telegram.org/bot<token>/getUpdates` to find your chat id. Put both under `[alerts.telegram]`.
@@ -155,13 +155,35 @@ What you get:
 
 | Alert | When | Sound |
 | --- | --- | --- |
-| Motion: *camera* | A new motion event starts, within `motion_hours` if set; at most one per camera per `motion_cooldown_minutes` | yes |
+| Person: *camera* | Person detection sees someone (inside `detection.hours`); at most one per camera per `motion_cooldown_minutes` | yes |
+| Motion: *camera* | A new motion event starts (outside `detection.hours` when person detection is on), within `motion_hours` if set; at most one per camera per `motion_cooldown_minutes` | yes |
 | Camera offline | A camera that should be recording hasn't recorded for `offline_after_minutes` | yes |
 | Camera back | It's recording again | quiet |
 | Recording drive missing / back | `require_mount` isn't mounted, or is mounted again | yes / quiet |
 | Recording drive nearly full | Free space falls below `low_disk_percent` | yes |
 
 Alerts include a picture where possible. While live view is running the picture comes from it, so no extra connection is made to the camera. A failed send is retried twice; the last failure shows on the Health panel. Set `motion_alerts = false` on a camera that faces a busy street.
+
+### Person detection
+
+With `[detection] enabled = true`, each time motion starts (and every `every_seconds` while it goes on) the Pi takes one picture and checks it for people with YOLOX-Nano, a small open model (Apache-2.0, by Megvii) that `install.sh` downloads to `/usr/local/share/localsecurecam/`. One check takes well under a second on a Pi 4 and only one runs at a time.
+
+- Inside `detection.hours` (or all day if empty), plain motion alerts stop and you get **Person: *camera*** instead, with the picture and a red box around each person. Trees, rain, cats and headlights no longer wake you up.
+- Every sighting is saved beside that day's clips (`people/` in the date folder) and listed in the app's **Alerts** tab. Clips with a person get a red **Person** tag. They are cleaned up with the footage.
+- Test the model on any photo: `localsecurecam find-people photo.jpg` prints what it found and saves `photo.people.jpg` with the boxes.
+- Too many false alarms: raise `min_score` (say 0.6). Missing people far from the camera: lower it (say 0.4).
+
+### Alerts in the phone app (Firebase)
+
+The phone app can get alerts itself, with the picture, through your own free Firebase project. The Pi sends to Google, Google wakes the phone. At home the notification shows the full picture from the Pi; away from home it shows a small preview that travels inside the message.
+
+1. Go to console.firebase.google.com and create a project (Analytics not needed).
+2. **Add app > Android**, package name `com.localsecurecam.localsecurecam`. Download `google-services.json` and put it in `app/android/app/`, then build the app again. (It's in `.gitignore`.)
+3. **Project settings > Service accounts > Generate new private key**. Copy the file to the Pi and install it: `sudo install -m 640 -o root -g pi firebase-key.json /etc/localsecurecam/firebase.json`, then delete the copy. This key can send messages to your app, so keep it private.
+4. In the config add `[alerts.fcm]` with `service_account = "/etc/localsecurecam/firebase.json"`, set `[alerts] enabled = true`, and run `./scripts/restart.sh`.
+5. Open the app, go to **Alerts** and allow notifications. The tab says when alerts will come to this phone. **Send test alert** on the dashboard checks the whole path.
+
+A phone that signs out stops getting alerts. A build without `google-services.json` works as before, just without app alerts.
 
 ## Health monitoring
 
@@ -271,7 +293,7 @@ What it protects, honestly: with the key file on the SD card, someone who takes 
 
 ## Phone app
 
-`app/` has a Flutter app for Android (it should also build for iPhone) with live view, recordings with thumbnails (save any clip to the phone's gallery with the download button), the health summary and the motion alerts on/paused switch. It signs in with the same username and password as the dashboard. See `app/README.md` to build it.
+`app/` has a Flutter app for Android (it should also build for iPhone) with live view, an **Alerts** tab with everyone the Pi has seen, phone notifications through Firebase (see *Alerts in the phone app*), recordings with thumbnails and Person tags (save any clip to the phone's gallery with the download button), the health summary and the motion alerts on/paused switch. It signs in with the same username and password as the dashboard. See `app/README.md` to build it.
 
 ## Settings worth knowing
 
@@ -310,6 +332,10 @@ All `/api` routes need a signed-in session. Changing requests (`POST`) also need
 | GET | `/api/cameras/{id}/verify?date=YYYY-MM-DD` | Re-hash a day's clips and check the hash chain |
 | POST | `/api/cameras/{id}/export` | Export `{"from": "YYYY-MM-DDTHH:MM:SS", "to": ...}` as one MP4 and a report |
 | GET | `/api/exports`, `/api/exports/{file}` | List exports, download one |
+| GET | `/api/people?date=YYYY-MM-DD` | People seen that day, all cameras, newest first |
+| GET | `/api/cameras/{id}/people/{date}/{file}` | A sighting's picture (JPEG, with boxes) |
+| GET | `/api/push` | Whether app alerts and person detection are on, and how many phones get alerts |
+| POST | `/api/push/register`, `/api/push/unregister` | Add or remove a phone's Firebase token, body `{"token"}` |
 
 The old `GET /camera/{id}/start` and `/stop` links are gone: start and stop are now `POST` and need a login.
 

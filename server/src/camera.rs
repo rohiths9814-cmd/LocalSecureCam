@@ -740,6 +740,7 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>)
                     if started {
                         alerts.motion(&cam2, at, score);
                     }
+                    alerts.motion_hit(&cam2, at);
                 }
             });
             let (hb2, id2) = (hb.clone(), id.clone());

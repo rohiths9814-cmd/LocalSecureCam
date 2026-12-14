@@ -63,6 +63,29 @@ fi
 sudo install -m 755 "$REPO/server/target/release/localsecurecam" "$BIN"
 echo "Installed $BIN"
 
+# --- 3b. Person detection model ---------------------------------------------
+# YOLOX-Nano (Apache-2.0, by Megvii), about 3.6 MB. Only used when
+# [detection] is turned on, but fetched now so it's ready.
+MODEL_DIR=/usr/local/share/localsecurecam
+MODEL="$MODEL_DIR/yolox_nano.onnx"
+MODEL_URL=https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+MODEL_SHA=c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d
+if [ -f "$MODEL" ] && echo "$MODEL_SHA  $MODEL" | sha256sum -c --status; then
+  say "Person detection model is already in place"
+else
+  say "Downloading the person detection model"
+  TMP_MODEL="$(mktemp)"
+  if curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$TMP_MODEL" "$MODEL_URL" \
+      && echo "$MODEL_SHA  $TMP_MODEL" | sha256sum -c --status; then
+    sudo mkdir -p "$MODEL_DIR"
+    sudo install -m 644 "$TMP_MODEL" "$MODEL"
+    echo "Saved $MODEL"
+  else
+    warn "couldn't download the person model; person detection stays off until this script runs again."
+  fi
+  rm -f "$TMP_MODEL"
+fi
+
 # --- 4. Settings ---------------------------------------------------------------
 sudo mkdir -p "$ETC"
 NEW_CONFIG=0

@@ -80,6 +80,23 @@ snapshot = true              # attach a picture
 # url = "https://ntfy.sh/pick-a-long-random-topic-name"
 # token = "${NTFY_TOKEN}"    # only for a protected topic
 
+# Alerts in the LocalSecureCam phone app, through your own Firebase project.
+# The key file comes from Firebase: Project settings > Service accounts >
+# Generate new private key. Keep it readable only by root and the service:
+#   sudo install -m 640 -o root -g pi firebase-key.json /etc/localsecurecam/firebase.json
+# [alerts.fcm]
+# service_account = "/etc/localsecurecam/firebase.json"
+
+# Person detection: when motion starts, a picture is checked for people.
+# While it's on, motion alerts become person alerts (with the picture and a
+# box around each person), and each sighting shows in the app's Alerts tab.
+[detection]
+enabled = false
+model = "/usr/local/share/localsecurecam/yolox_nano.onnx"   # install.sh puts it here
+min_score = 0.5           # 0 to 1; higher means fewer false alarms, may miss some
+every_seconds = 10        # while motion goes on, check a new picture this often
+hours = ""                # e.g. "18:00-06:00" for night only; empty = any time
+
 [export]
 max_minutes = 120   # longest range you can export as one file
 keep_hours = 24     # exported files are deleted after this long (0 = keep)

@@ -4,6 +4,8 @@
 
 use crate::camera::{self, Camera, Status};
 use crate::config::{Config, Hours, NtfyConfig, TelegramConfig};
+use crate::detect::Detector;
+use crate::fcm::{Fcm, Phones, PushError};
 use crate::storage::{free_percent, storage_ready};
 use base64::Engine;
 use chrono::NaiveDateTime;
@@ -25,6 +27,19 @@ pub struct Alert {
     pub urgent: bool,
     pub tags: &'static str,
     pub snapshot: Option<SnapshotFrom>,
+    /// A picture already taken (person alerts); used instead of a snapshot.
+    pub picture: Option<Vec<u8>>,
+    /// Extra details for the phone app's notification.
+    pub push: Option<PushInfo>,
+}
+
+/// Lets the app fetch the full picture of a person sighting from the Pi.
+#[derive(Clone)]
+pub struct PushInfo {
+    pub kind: &'static str,
+    pub camera: String,
+    pub date: String,
+    pub picture: String,
 }
 
 /// Where to take a picture for an alert.
@@ -66,6 +81,14 @@ pub struct Alerts {
     log: Mutex<AlertLog>,
     /// Disarmed means no motion alerts (recording carries on). Saved across restarts.
     armed: AtomicBool,
+    /// Person detection, when it's on and its model loaded.
+    detector: Option<Arc<Detector>>,
+    /// One person check at a time, so a busy night can't swamp the Pi.
+    check_slot: Arc<tokio::sync::Semaphore>,
+    last_check: Mutex<HashMap<String, Instant>>,
+    fcm: Option<Fcm>,
+    /// Phones that turned on app alerts.
+    pub phones: Phones,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -110,7 +133,37 @@ impl Alerts {
         } else {
             (None, None)
         };
+        let detector = if cfg.detection.enabled {
+            match Detector::load(&cfg.detection.model) {
+                Ok(d) => {
+                    tracing::info!("person detection on");
+                    Some(Arc::new(d))
+                }
+                Err(e) => {
+                    tracing::error!("person detection is off: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let fcm = cfg
+            .alerts
+            .fcm
+            .as_ref()
+            .and_then(|f| match Fcm::load(&f.service_account) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    tracing::error!("app alerts are off: {e}");
+                    None
+                }
+            });
         let alerts = Arc::new(Alerts {
+            detector,
+            check_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            last_check: Mutex::new(HashMap::new()),
+            fcm,
+            phones: Phones::load(cfg.state_dir().join("push_tokens.json")),
             tx,
             client,
             last_motion: Mutex::new(HashMap::new()),
@@ -147,7 +200,26 @@ impl Alerts {
         if self.cfg.alerts.ntfy.is_some() {
             v.push("ntfy");
         }
+        if self.fcm.is_some() {
+            v.push("app");
+        }
         v
+    }
+
+    /// True when the app can get alerts (Firebase is set up on the Pi).
+    pub fn app_alerts(&self) -> bool {
+        self.fcm.is_some()
+    }
+
+    pub fn detecting(&self) -> bool {
+        self.detector.is_some()
+    }
+
+    /// True when person detection covers this moment, so person alerts
+    /// replace plain motion alerts.
+    fn detecting_at(&self, at: NaiveDateTime) -> bool {
+        self.detector.is_some()
+            && Hours::parse(&self.cfg.detection.hours).is_none_or(|h| h.contains(at.time()))
     }
 
     pub fn armed(&self) -> bool {
@@ -188,6 +260,9 @@ impl Alerts {
         if !a.enabled || !a.on_motion || !cam.cfg.motion_alerts || !self.armed() {
             return;
         }
+        if self.detecting_at(at) {
+            return; // a person alert comes instead, if it's a person
+        }
         if let Some(h) = Hours::parse(&a.motion_hours)
             && !h.contains(at.time())
         {
@@ -204,6 +279,8 @@ impl Alerts {
         let name = cam.cfg.display_name();
         let delay = Duration::from_secs(self.cfg.live.segment_seconds as u64 + 1);
         self.send(Alert {
+            picture: None,
+            push: None,
             title: format!("Motion: {name}"),
             body: format!(
                 "Motion on {name} at {} (score {score:.2}).",
@@ -217,6 +294,130 @@ impl Alerts {
         });
     }
 
+    /// Called on every motion hit. While motion goes on, a picture is checked
+    /// for people every few seconds; each person seen is saved, and alerted.
+    pub fn motion_hit(self: &Arc<Self>, cam: &Arc<Camera>, at: NaiveDateTime) {
+        if !self.detecting_at(at) {
+            return;
+        }
+        let every = Duration::from_secs(self.cfg.detection.every_seconds.max(3));
+        {
+            let last = self.last_check.lock().unwrap();
+            if last.get(cam.id()).is_some_and(|t| t.elapsed() < every) {
+                return;
+            }
+        }
+        let Ok(slot) = self.check_slot.clone().try_acquire_owned() else {
+            return; // another camera's picture is being checked; try on the next hit
+        };
+        self.last_check
+            .lock()
+            .unwrap()
+            .insert(cam.id().to_string(), Instant::now());
+        let (me, cam) = (self.clone(), cam.clone());
+        tokio::spawn(async move {
+            if let Err(e) = me.check_for_people(&cam, at).await {
+                tracing::warn!("[{}] person check: {e}", cam.id());
+            }
+            drop(slot);
+        });
+    }
+
+    async fn check_for_people(&self, cam: &Camera, at: NaiveDateTime) -> Result<(), String> {
+        let Some(det) = self.detector.clone() else {
+            return Ok(());
+        };
+        // The live view runs a few seconds behind, so wait for this moment to reach it.
+        let mut src = SnapshotFrom::camera(&self.cfg, cam, Duration::ZERO);
+        if src.live_dir.is_some() {
+            src.delay = Duration::from_secs(self.cfg.live.segment_seconds as u64 + 1);
+        }
+        let jpeg = snapshot(&self.cfg.ffmpeg, &src).await?;
+        let min = self.cfg.detection.min_score;
+        let root = self.cfg.recordings_dir.clone();
+        let id = cam.id().to_string();
+        let found = tokio::task::spawn_blocking(move || {
+            let people = det.people(&jpeg, min)?;
+            if people.is_empty() {
+                return Ok::<_, String>(None);
+            }
+            let marked = crate::detect::mark_people(&jpeg, &people).unwrap_or(jpeg);
+            let best = people.iter().map(|p| p.score).fold(0.0, f32::max);
+            let s = crate::sightings::save(&root, &id, at, best, people.len(), &marked)
+                .map_err(|e| format!("couldn't save the picture: {e}"))?;
+            Ok(Some((s, marked)))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let Some((s, marked)) = found else {
+            return Ok(());
+        };
+        tracing::info!(
+            "[{}] {} seen at {} ({:.0}%)",
+            cam.id(),
+            if s.count == 1 {
+                "a person".to_string()
+            } else {
+                format!("{} people", s.count)
+            },
+            at.format("%H:%M:%S"),
+            s.score * 100.0
+        );
+        self.person_alert(cam, at, &s, marked);
+        Ok(())
+    }
+
+    fn person_alert(
+        &self,
+        cam: &Camera,
+        at: NaiveDateTime,
+        s: &crate::sightings::Sighting,
+        picture: Vec<u8>,
+    ) {
+        let a = &self.cfg.alerts;
+        if !a.enabled || !a.on_motion || !cam.cfg.motion_alerts || !self.armed() {
+            return;
+        }
+        if let Some(h) = Hours::parse(&a.motion_hours)
+            && !h.contains(at.time())
+        {
+            return;
+        }
+        {
+            let cooldown = Duration::from_secs(a.motion_cooldown_minutes * 60);
+            let key = format!("person:{}", cam.id());
+            let mut last = self.last_motion.lock().unwrap();
+            if last.get(&key).is_some_and(|t| t.elapsed() < cooldown) {
+                return;
+            }
+            last.insert(key, Instant::now());
+        }
+        let name = cam.cfg.display_name();
+        let who = if s.count == 1 {
+            "A person".to_string()
+        } else {
+            format!("{} people", s.count)
+        };
+        self.send(Alert {
+            title: format!("Person: {name}"),
+            body: format!(
+                "{who} seen on {name} at {} ({:.0}% sure).",
+                at.format("%H:%M:%S"),
+                s.score * 100.0
+            ),
+            urgent: true,
+            tags: "bust_in_silhouette",
+            snapshot: None,
+            picture: Some(picture),
+            push: Some(PushInfo {
+                kind: "person",
+                camera: cam.id().to_string(),
+                date: at.date().format(crate::library::DATE_FMT).to_string(),
+                picture: s.picture.clone(),
+            }),
+        });
+    }
+
     /// Sends a test alert right away, to every service, and reports the result.
     /// Works even while `enabled = false`, so the setup can be checked first.
     /// Errors come with an HTTP status: 400 not set up, 429 too soon, 502 failed.
@@ -224,7 +425,7 @@ impl Alerts {
         if self.services().is_empty() {
             return Err((
                 400,
-                "No alert service is set up. Add [alerts.telegram] or [alerts.ntfy] to the config."
+                "No alert service is set up. Add [alerts.telegram], [alerts.ntfy] or [alerts.fcm] to the config."
                     .into(),
             ));
         }
@@ -243,6 +444,8 @@ impl Alerts {
             None => "Test alert from LocalSecureCam.".into(),
         };
         let alert = Alert {
+            picture: None,
+            push: None,
             title: "LocalSecureCam test".into(),
             body,
             urgent: false,
@@ -254,9 +457,11 @@ impl Alerts {
 
     /// Takes the picture (if any) and sends to each service, retrying a few times.
     async fn deliver(&self, alert: &Alert) -> Result<String, String> {
-        let mut picture = None;
+        let mut picture = alert.picture.clone();
         let mut notes = Vec::new();
-        if let Some(src) = &alert.snapshot {
+        if picture.is_none()
+            && let Some(src) = &alert.snapshot
+        {
             match snapshot(&self.cfg.ffmpeg, src).await {
                 Ok(jpg) => picture = Some(jpg),
                 Err(e) => {
@@ -279,13 +484,49 @@ impl Alerts {
                 Err(e) => errors.push(format!("ntfy failed ({e})")),
             }
         }
+        if let Some(f) = &self.fcm {
+            let phones = self.phones.tokens();
+            if phones.is_empty() {
+                notes.push("no phone has app alerts on yet".to_string());
+            } else {
+                let data = self.push_data(alert, picture.as_deref()).await;
+                let mut ok = 0;
+                let mut failed = None;
+                for phone in &phones {
+                    let mut result = f.send(&self.client, phone, &data, alert.urgent).await;
+                    if matches!(result, Err(PushError::Other(_))) {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        result = f.send(&self.client, phone, &data, alert.urgent).await;
+                    }
+                    match result {
+                        Ok(()) => ok += 1,
+                        Err(PushError::Gone) => {
+                            tracing::info!("a phone stopped taking app alerts; forgetting it");
+                            let _ = self.phones.remove(phone);
+                        }
+                        Err(PushError::Other(e)) => failed = Some(e),
+                    }
+                }
+                if ok > 0 {
+                    sent.push("the app");
+                } else if let Some(e) = failed {
+                    errors.push(format!("App alert failed ({e})"));
+                } else {
+                    notes.push("no phone has app alerts on now".to_string());
+                }
+            }
+        }
         let mut log = self.log.lock().unwrap();
         if !sent.is_empty() {
             log.sent += 1;
             log.last_sent = Some(camera::now());
         }
         if errors.is_empty() {
-            let mut msg = format!("Sent to {}", sent.join(" and "));
+            let mut msg = if sent.is_empty() {
+                "Nothing was sent".to_string()
+            } else {
+                format!("Sent to {}", sent.join(" and "))
+            };
             if !notes.is_empty() {
                 msg.push_str(&format!(", {}", notes.join(", ")));
             }
@@ -300,6 +541,31 @@ impl Alerts {
             log.last_error_at = Some(camera::now());
             Err(e)
         }
+    }
+
+    /// The data a push carries. The app shows the title and text, and the
+    /// small preview, or fetches the full picture from the Pi when it can.
+    async fn push_data(&self, alert: &Alert, picture: Option<&[u8]>) -> crate::fcm::Data {
+        let mut d = crate::fcm::Data::new();
+        d.insert("title", alert.title.chars().take(120).collect());
+        d.insert("body", alert.body.chars().take(300).collect());
+        d.insert("tag", alert.tags.to_string());
+        d.insert("urgent", alert.urgent.to_string());
+        if let Some(p) = &alert.push {
+            d.insert("kind", p.kind.to_string());
+            d.insert("camera", p.camera.clone());
+            d.insert("date", p.date.clone());
+            d.insert("picture", p.picture.clone());
+        }
+        if let Some(jpg) = picture {
+            let jpg = jpg.to_vec();
+            if let Ok(Some(b64)) =
+                tokio::task::spawn_blocking(move || crate::detect::tiny_preview(&jpg, 2800)).await
+            {
+                d.insert("preview", b64);
+            }
+        }
+        d
     }
 
     /// Watches cameras, the drive and free space, and sends an alert when
@@ -323,6 +589,8 @@ impl Alerts {
                     if !ready && !drive_missing {
                         drive_missing = true;
                         self.send(Alert {
+                            picture: None,
+                            push: None,
                             title: "Recording drive missing".into(),
                             body: format!(
                                 "The drive at {} isn't mounted, so nothing is being recorded.",
@@ -335,6 +603,8 @@ impl Alerts {
                     } else if ready && drive_missing {
                         drive_missing = false;
                         self.send(Alert {
+                            picture: None,
+                            push: None,
                             title: "Recording drive is back".into(),
                             body: "The drive is mounted again and recording has resumed.".into(),
                             urgent: false,
@@ -352,6 +622,8 @@ impl Alerts {
                     if f < a.low_disk_percent && !disk_low {
                         disk_low = true;
                         self.send(Alert {
+                            picture: None,
+                            push: None,
                             title: "Recording drive nearly full".into(),
                             body: format!(
                                 "Only {f}% free. Old footage is deleted automatically, but it isn't keeping up."
@@ -383,6 +655,8 @@ impl Alerts {
                                 .map(|(_, e)| format!(" Last error: {e}"))
                                 .unwrap_or_default();
                             self.send(Alert {
+                                picture: None,
+                                push: None,
                                 title: format!("Camera offline: {name}"),
                                 body: format!(
                                     "{name} hasn't recorded since {}. Check its power and network.{why}",
@@ -398,6 +672,8 @@ impl Alerts {
                             if status == Status::Recording {
                                 let mins = (camera::now() - since).num_minutes();
                                 self.send(Alert {
+                                    picture: None,
+                                    push: None,
                                     title: format!("Camera back: {name}"),
                                     body: format!(
                                         "{name} is recording again after {mins} min offline."
