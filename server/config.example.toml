@@ -31,6 +31,7 @@ stall_timeout_seconds = 30     # restart ffmpeg if it goes quiet this long
 reconnect_delay_seconds = 7
 thumbnails = true              # a small picture of each clip for the dashboard
 hash_chain = true              # record a SHA-256 of each clip so edits or deletions show
+seekable_clips = true          # rewrite finished clips so phones can jump to any point
 
 [retention]
 keep_days = 7

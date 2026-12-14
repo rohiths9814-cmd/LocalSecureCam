@@ -131,6 +131,10 @@ pub struct RecordingConfig {
     pub thumbnails: bool,
     /// Keep a SHA-256 hash chain of finished clips, to show they weren't edited.
     pub hash_chain: bool,
+    /// Rewrite each finished clip as a normal MP4 (no re-encoding) so phones
+    /// can jump to any point in it. Clips are recorded in fragments so a
+    /// power cut can't spoil them, and some players can't seek in those.
+    pub seekable_clips: bool,
 }
 
 impl Default for RecordingConfig {
@@ -142,6 +146,7 @@ impl Default for RecordingConfig {
             reconnect_delay_seconds: 7,
             thumbnails: true,
             hash_chain: true,
+            seekable_clips: true,
         }
     }
 }
