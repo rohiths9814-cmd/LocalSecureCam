@@ -178,7 +178,7 @@ With `[detection] enabled = true`, each time motion starts (and every `every_sec
 The phone app can get alerts itself, with the picture, through your own free Firebase project. The Pi sends to Google, Google wakes the phone. At home the notification shows the full picture from the Pi; away from home it shows a small preview that travels inside the message.
 
 1. Go to console.firebase.google.com and create a project (Analytics not needed).
-2. **Add app > Android**, package name `com.localsecurecam.localsecurecam`. Download `google-services.json` and put it in `app/android/app/`, then build the app again. (It's in `.gitignore`.)
+2. **Add app > Android**, package name `com.lomivara.localsecurecam`. Download `google-services.json` and put it in `app/android/app/`, then build the app again. (It's in `.gitignore`.)
 3. **Project settings > Service accounts > Generate new private key**. Copy the file to the Pi and install it: `sudo install -m 640 -o root -g pi firebase-key.json /etc/localsecurecam/firebase.json`, then delete the copy. This key can send messages to your app, so keep it private.
 4. In the config add `[alerts.fcm]` with `service_account = "/etc/localsecurecam/firebase.json"`, set `[alerts] enabled = true`, and run `./scripts/restart.sh`.
 5. Open the app, go to **Alerts** and allow notifications. The tab says when alerts will come to this phone. **Send test alert** on the dashboard checks the whole path.
