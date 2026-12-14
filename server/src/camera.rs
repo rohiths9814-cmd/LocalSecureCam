@@ -569,6 +569,9 @@ fn motion_command(cfg: &Config, cam: &CameraConfig) -> Command {
     if cfg.motion.keyframes_only {
         args.extend(["-skip_frame", "nokey"].map(String::from));
     }
+    // One decoder thread is plenty for keyframes or a sub-stream, and saves
+    // about 30 MB per camera compared with ffmpeg's default thread count.
+    args.extend(["-threads", "1"].map(String::from));
     args.extend([
         "-i".into(),
         url.to_string(),
