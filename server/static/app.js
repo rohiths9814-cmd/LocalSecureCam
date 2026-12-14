@@ -441,7 +441,7 @@ async function verifyDay() {
     if (r.changed) parts.push(`${r.changed} changed`);
     if (r.missing) parts.push(`${r.missing} missing`);
     if (r.notHashed) parts.push(`${r.notHashed} not hashed yet`);
-    if (r.deleted) parts.push(`${r.deleted} deleted from the app`);
+    if (r.deleted) parts.push(`${r.deleted} deleted on purpose`);
     const broken = r.folders.filter((f) => !f.chainIntact).map((f) => f.problem);
     msg.className = r.ok ? 'muted' : 'bad-text';
     msg.textContent = `${r.ok ? 'Footage looks untouched' : 'Footage was changed'}: ${parts.join(', ')}.${broken.length ? ` ${broken.join(' ')}` : ''}`;

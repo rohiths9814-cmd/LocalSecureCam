@@ -251,7 +251,7 @@ fn write_report(
             ClipState::Changed => "CHANGED since it was recorded",
             ClipState::Missing => "missing",
             ClipState::NotHashed => "no hash yet",
-            ClipState::Deleted => "deleted from the app",
+            ClipState::Deleted => "deleted on purpose (from the app, or after backup)",
         };
         let _ = writeln!(
             r,

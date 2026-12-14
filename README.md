@@ -137,6 +137,8 @@ url = "rtsp://admin:${CAMERA1_PASSWORD}@192.168.31.196:554/"
 
 If a variable is missing, the app refuses to start and names it. Passwords are hidden in logs and on the health panel. The app warns at start-up if a password is written straight into a config file that every user on the Pi can read.
 
+Logins last `session_days` (7 by default) and survive restarts: sessions are kept in `sessions.json` in the state folder, saved as hashes of their tokens and readable only by the service user. Changing the username or password signs everyone out.
+
 When you run `check-config` or `test-alert` by hand, load the env file first: `sudo bash -c 'set -a; . /etc/localsecurecam/env; localsecurecam check-config --config /etc/localsecurecam/config.toml'`.
 
 ## Phone alerts
@@ -174,7 +176,7 @@ How the evidence works:
 
 - About a minute after each clip is finished, its size and SHA-256 are written to `hashes.log` in the day folder. Each line also holds the hash of the line before it, so the lines form a chain.
 - If someone edits a clip, its hash no longer matches. If someone deletes a clip, the chain still lists it. If someone also deletes its line from `hashes.log`, the chain breaks at the next line.
-- Clips you delete with the Delete button (in the dashboard or the phone app) are noted in `deleted.log` in the day folder, with who deleted them and when. The check then shows them as deleted from the app rather than missing. The clip being recorded right now can't be deleted.
+- Clips you delete with the Delete button (in the dashboard or the phone app) are noted in `deleted.log` in the day folder, with who deleted them and when. The check then shows them as deleted on purpose rather than missing. The clip being recorded right now can't be deleted.
 - **Check this day's footage** re-hashes every clip and reports how many match, changed, are missing or aren't hashed yet (the clip being recorded).
 - The export report lists each source clip with its hash and whether it still matches, the day's last chain hash, and the SHA-256 of the exported file. Keep the report with the video; anyone can check the video later with `sha256sum`.
 
@@ -216,9 +218,14 @@ Clips can be copied as they finish to Google Drive (or anything [rclone](https:/
    bandwidth_limit = "1M"   # keep some upload speed for everything else
    remote_keep_days = 30
    hours = "18:00-06:00"    # only clips from these hours; leave out for any time
+   delete_after_backup = true  # remove each clip from the Pi once it's uploaded
    ```
 
    To leave a camera out of the backup, add `backup = false` to its `[[cameras]]` block.
+
+With `delete_after_backup = true`, a clip is removed from the Pi only after rclone has uploaded it and checked it arrived whole. It's noted in `deleted.log` (by `backup`), so the clip check shows it as deleted on purpose, and it no longer appears in the dashboard or app: watch it in Google Drive instead. Clips outside the backup hours stay on the Pi as usual.
+
+If the Health panel shows `rateLimitExceeded`, Google is limiting rclone's shared app. Make your own free client ID ([rclone's guide](https://rclone.org/drive/#making-your-own-client-id)), then `rclone config`, edit `gdrive`, and enter the client id and secret.
 
 Uploads run one at a time; a failed upload is tried again 10 minutes later, and the last error shows on the Health panel. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.
 

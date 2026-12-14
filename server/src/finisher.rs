@@ -630,6 +630,22 @@ impl Finisher {
                     st.uploaded += 1;
                     st.last_upload = Some(camera::now());
                     tracing::info!("[{}] backed up {}", job.camera, job.file);
+                    // rclone checks the upload's size and checksum before it
+                    // reports success, so the Pi's copy is no longer needed.
+                    if b.delete_after_backup {
+                        match delete_clip(&job.local, "backup") {
+                            Ok(()) => tracing::info!(
+                                "[{}] removed {} from the Pi after backup",
+                                job.camera,
+                                job.file
+                            ),
+                            Err(e) => tracing::warn!(
+                                "[{}] couldn't remove {} after backup: {e}",
+                                job.camera,
+                                job.file
+                            ),
+                        }
+                    }
                 }
                 Err(e) => {
                     self.failed

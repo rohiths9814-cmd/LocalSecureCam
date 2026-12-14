@@ -274,7 +274,7 @@ async fn run(cfg: Arc<Config>) {
             .iter()
             .map(|c| Camera::new(c.clone(), camera::initial_audio(&cfg, c)))
             .collect(),
-        auth: auth::Auth::new(cfg.auth.clone()),
+        auth: auth::Auth::with_store(cfg.auth.clone(), cfg.state_dir().join("sessions.json")),
         cfg: cfg.clone(),
         alerts: alerts.clone(),
         started: std::time::Instant::now(),

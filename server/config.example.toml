@@ -93,6 +93,7 @@ motion_only = true        # only clips that had motion; false = every clip
 bandwidth_limit = ""      # e.g. "1M" to cap uploads at 1 MB/s; empty = no limit
 remote_keep_days = 30     # delete backups older than this from the remote (0 = keep)
 hours = ""                # e.g. "18:00-06:00" to copy only night clips; empty = any time
+delete_after_backup = false  # true removes a clip from the Pi once it is safely uploaded
 
 # One [[cameras]] block per camera. Only id and url are required.
 [[cameras]]
