@@ -365,10 +365,14 @@ fn record_command(
     args.extend(streams.clone());
     args.extend(
         [
-            "-movflags",
-            "+frag_keyframe+empty_moov",
             "-f",
             "segment",
+            // Fragmented MP4, so a clip cut short (stop, crash, power loss)
+            // still plays up to the last second or two. The flags must go to
+            // the MP4 muxer inside the segment muxer; a plain -movflags is
+            // ignored there and leaves the index at the end of the file.
+            "-segment_format_options",
+            "movflags=+frag_keyframe+empty_moov+default_base_moof",
             "-segment_atclocktime",
             "1",
             "-reset_timestamps",
@@ -391,6 +395,13 @@ fn record_command(
 
     if let Some(live) = live {
         args.extend(streams);
+        if can_drop_untimed(&cfg.ffmpeg) {
+            // Some cameras send a first video packet with no timestamp. The MP4
+            // recording copes, but the live view's MPEG-TS muxer stops with
+            // "first pts and dts value must be set", which ends the recording
+            // too. Drop such packets from the live view only.
+            args.extend(["-bsf:v".into(), DROP_UNTIMED.into()]);
+        }
         args.extend(["-f".into(), "hls".into()]);
         args.extend(["-hls_time".into(), cfg.live.segment_seconds.to_string()]);
         args.extend(
@@ -416,6 +427,28 @@ fn record_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     cmd
+}
+
+/// A bitstream filter that drops packets missing a timestamp.
+const DROP_UNTIMED: &str = r"noise=drop=eq(pts\,nopts)+eq(dts\,nopts)";
+
+/// Whether this ffmpeg's `noise` filter takes a drop expression (ffmpeg 5.1
+/// and newer). Older ones would refuse the whole command, so leave it out.
+fn can_drop_untimed(ffmpeg: &Path) -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| {
+        std::process::Command::new(ffmpeg)
+            .args(["-hide_banner", "-h", "bsf=noise"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.trim_start().starts_with("-drop ") && l.contains("<string>"))
+            })
+            .unwrap_or(false)
+    })
 }
 
 /// Which streams to keep: the video as-is, plus the sound converted to AAC
