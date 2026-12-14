@@ -14,7 +14,8 @@ if (file("google-services.json").exists()) {
 
 android {
     namespace = "com.lomivara.localsecurecam"
-    compileSdk = flutter.compileSdkVersion
+    // flutter_local_notifications and androidx.core 1.19 need SDK 37 to build.
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
