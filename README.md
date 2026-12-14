@@ -30,6 +30,43 @@ The server is written in Rust (`server/`) and uses `ffmpeg` for all video work. 
 
 ## Install on the Raspberry Pi
 
+### Quick install
+
+On the Pi (Raspberry Pi OS 64-bit recommended), as your normal user:
+
+```
+sudo apt install -y git
+git clone -b claude https://github.com/rohiths9814-cmd/LocalSecureCam.git
+cd LocalSecureCam
+./scripts/install.sh
+```
+
+The script installs ffmpeg and Rust, builds the server, copies the example settings to `/etc/localsecurecam/config.toml` and opens them in nano for your camera addresses, asks you to choose the dashboard password, checks the settings and starts the service as your user. The first build takes 15 to 30 minutes on a Pi. At the end it prints the dashboard address.
+
+To update later, run `git pull` and then `./scripts/install.sh` again. It keeps your settings and password, rebuilds and restarts the service.
+
+### The recording drive
+
+By default footage goes to `/mnt/cctv/recordings`, and nothing records unless a drive is mounted at `/mnt/cctv` (so the SD card can't fill up). To mount a pendrive or SSD there every boot:
+
+```
+lsblk -o NAME,SIZE,MODEL,MOUNTPOINT      # find it, e.g. sda1
+sudo blkid /dev/sda1                     # note its UUID and TYPE
+sudo mkdir -p /mnt/cctv
+```
+
+Add a line to `/etc/fstab` with that UUID and type, for example:
+
+```
+UUID=1234-ABCD  /mnt/cctv  ext4  defaults,nofail  0  2
+```
+
+Then `sudo mount -a`, and run `./scripts/install.sh` again so it makes the recordings folder with the right owner. A drive formatted as ext4 works best; to encrypt it, see "Encrypting the drive" below.
+
+### Step by step
+
+If you'd rather do it by hand:
+
 1. Install ffmpeg and Rust (Raspberry Pi OS 64-bit recommended):
 
    ```
@@ -70,7 +107,7 @@ The server is written in Rust (`server/`) and uses `ffmpeg` for all video work. 
 
    Then `sudo chown root:pi /etc/localsecurecam/env && sudo chmod 640 /etc/localsecurecam/env`, so only root and the service can read it. (You can put it in `config.toml` as `password_hash` instead.) If no password is set, the server makes a temporary one at each start and prints it in the log.
 
-5. Run it as a service:
+5. Run it as a service. The service file runs as the `pi` user; newer Raspberry Pi OS images let you pick another name, so change `User=` and `Group=` to yours if needed:
 
    ```
    sudo cp ../systemd/localsecurecam.service /etc/systemd/system/
