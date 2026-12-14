@@ -87,6 +87,8 @@ pub struct Alerts {
     check_slot: Arc<tokio::sync::Semaphore>,
     last_check: Mutex<HashMap<String, Instant>>,
     fcm: Option<Fcm>,
+    /// Whether someone is home, when [home] lists phones.
+    presence: Option<Arc<crate::presence::Presence>>,
     /// Phones that turned on app alerts.
     pub phones: Phones,
 }
@@ -163,6 +165,7 @@ impl Alerts {
             check_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             last_check: Mutex::new(HashMap::new()),
             fcm,
+            presence: crate::presence::Presence::new(&cfg.home),
             phones: Phones::load(cfg.state_dir().join("push_tokens.json")),
             tx,
             client,
@@ -226,6 +229,20 @@ impl Alerts {
         self.armed.load(Ordering::SeqCst)
     }
 
+    pub fn presence(&self) -> Option<Arc<crate::presence::Presence>> {
+        self.presence.clone()
+    }
+
+    /// True while a phone from [home] is on the Wi-Fi, which pauses motion
+    /// and person alerts. None when [home] lists no phones.
+    pub fn home(&self) -> Option<bool> {
+        self.presence.as_ref().map(|p| p.home())
+    }
+
+    fn at_home(&self) -> bool {
+        self.home() == Some(true)
+    }
+
     /// Arms or disarms motion alerts and saves the choice. If the state folder
     /// can't be written, the change still applies until the next restart.
     pub fn set_armed(&self, armed: bool) -> Result<(), String> {
@@ -257,7 +274,7 @@ impl Alerts {
     /// Called when a new motion event starts.
     pub fn motion(&self, cam: &Camera, at: NaiveDateTime, score: f64) {
         let a = &self.cfg.alerts;
-        if !a.enabled || !a.on_motion || !cam.cfg.motion_alerts || !self.armed() {
+        if !a.enabled || !a.on_motion || !cam.cfg.motion_alerts || !self.armed() || self.at_home() {
             return;
         }
         if self.detecting_at(at) {
@@ -299,6 +316,9 @@ impl Alerts {
     pub fn motion_hit(self: &Arc<Self>, cam: &Arc<Camera>, at: NaiveDateTime) {
         if !self.detecting_at(at) {
             return;
+        }
+        if self.at_home() {
+            return; // no alerts while you're home, so the Pi skips the work too
         }
         let every = Duration::from_secs(self.cfg.detection.every_seconds.max(3));
         {
@@ -400,7 +420,7 @@ impl Alerts {
         picture: Vec<u8>,
     ) {
         let a = &self.cfg.alerts;
-        if !a.enabled || !a.on_motion || !cam.cfg.motion_alerts || !self.armed() {
+        if !a.enabled || !a.on_motion || !cam.cfg.motion_alerts || !self.armed() || self.at_home() {
             return;
         }
         if let Some(h) = Hours::parse(&a.motion_hours)

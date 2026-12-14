@@ -43,6 +43,8 @@ pub struct Config {
     pub export: ExportConfig,
     #[serde(default)]
     pub detection: DetectionConfig,
+    #[serde(default)]
+    pub home: HomeConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -348,6 +350,30 @@ impl Default for DetectionConfig {
     }
 }
 
+/// Pauses motion and person alerts while you're home, going by whether your
+/// phone is on the home Wi-Fi. Recording carries on.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HomeConfig {
+    /// Your phones' addresses on the home Wi-Fi, e.g. ["192.168.31.50"].
+    /// While any of them is on it, motion and person alerts pause. Empty = off.
+    pub phones: Vec<String>,
+    /// Alerts come back once no phone has been seen for this many minutes.
+    pub away_after_minutes: u64,
+    /// How often the Pi looks for the phones.
+    pub check_every_seconds: u64,
+}
+
+impl Default for HomeConfig {
+    fn default() -> Self {
+        Self {
+            phones: Vec::new(),
+            away_after_minutes: 10,
+            check_every_seconds: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BackupConfig {
@@ -502,6 +528,21 @@ impl Config {
     fn validate(&self) -> Result<(), String> {
         if self.cameras.is_empty() {
             return Err("config has no [[cameras]]".into());
+        }
+        for p in &self.home.phones {
+            if p.trim().parse::<std::net::Ipv4Addr>().is_err() {
+                return Err(format!(
+                    "[home] phones: {p:?} isn't an address like \"192.168.31.50\""
+                ));
+            }
+        }
+        if !self.home.phones.is_empty() {
+            if self.home.away_after_minutes == 0 {
+                return Err("[home] away_after_minutes must be at least 1".into());
+            }
+            if self.home.check_every_seconds < 10 {
+                return Err("[home] check_every_seconds must be at least 10".into());
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for c in &self.cameras {
@@ -714,5 +755,20 @@ mod tests {
         ))
         .unwrap();
         fcm.validate().unwrap();
+    }
+
+    #[test]
+    fn home_phones_must_be_addresses() {
+        let top = "recordings_dir = \"/tmp/rec\"\n";
+        let base = "[[cameras]]\nid = \"c1\"\nurl = \"rtsp://10.0.0.2/\"\n";
+        let ok: Config = toml::from_str(&format!(
+            "{top}[home]\nphones = [\"192.168.31.50\"]\n{base}"
+        ))
+        .unwrap();
+        ok.validate().unwrap();
+        assert_eq!(ok.home.away_after_minutes, 10);
+        let bad: Config =
+            toml::from_str(&format!("{top}[home]\nphones = [\"my phone\"]\n{base}")).unwrap();
+        assert!(bad.validate().unwrap_err().contains("[home]"));
     }
 }
