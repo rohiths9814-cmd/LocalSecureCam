@@ -336,21 +336,46 @@ impl Alerts {
         let min = self.cfg.detection.min_score;
         let root = self.cfg.recordings_dir.clone();
         let id = cam.id().to_string();
+        let turn = cam.cfg.person_rotate;
         let found = tokio::task::spawn_blocking(move || {
-            let people = det.people(&jpeg, min)?;
+            let started = Instant::now();
+            // The saved picture and the alert show it turned too, so people stand upright.
+            let jpeg = crate::detect::rotate(jpeg, turn)?;
+            // Look a little below the bar too, so the log can say how close it came.
+            let mut people = det.people(&jpeg, (min * 0.4).max(0.1))?;
+            let closest = people.iter().map(|p| p.score).fold(0.0, f32::max);
+            people.retain(|p| p.score >= min);
             if people.is_empty() {
-                return Ok::<_, String>(None);
+                return Ok::<_, String>(Err((closest, started.elapsed())));
             }
             let marked = crate::detect::mark_people(&jpeg, &people).unwrap_or(jpeg);
             let best = people.iter().map(|p| p.score).fold(0.0, f32::max);
             let s = crate::sightings::save(&root, &id, at, best, people.len(), &marked)
                 .map_err(|e| format!("couldn't save the picture: {e}"))?;
-            Ok(Some((s, marked)))
+            Ok(Ok((s, marked)))
         })
         .await
         .map_err(|e| e.to_string())??;
-        let Some((s, marked)) = found else {
-            return Ok(());
+        let (s, marked) = match found {
+            Ok(found) => found,
+            Err((closest, took)) => {
+                let guess = if closest > 0.0 {
+                    format!(
+                        "closest guess {:.0}%, needs {:.0}%",
+                        closest * 100.0,
+                        min * 100.0
+                    )
+                } else {
+                    "nothing like a person".to_string()
+                };
+                tracing::info!(
+                    "[{}] person check at {}: nobody seen ({guess}; took {:.1} s)",
+                    cam.id(),
+                    at.format("%H:%M:%S"),
+                    took.as_secs_f32()
+                );
+                return Ok(());
+            }
         };
         tracing::info!(
             "[{}] {} seen at {} ({:.0}%)",
@@ -859,6 +884,10 @@ pub async fn snapshot(ffmpeg: &Path, src: &SnapshotFrom) -> Result<Vec<u8>, Stri
         Some(seg) => args.extend(["-i".into(), seg.to_string_lossy().into_owned()]),
         None => {
             args.extend(camera::input_args(&src.url));
+            // A camera stream starts mid-picture, so the first frame decoded is
+            // usually a grey smear (H.265 reports "Could not find ref"). Waiting
+            // for the next keyframe gives a whole picture.
+            args.extend(["-skip_frame".into(), "nokey".into()]);
             args.extend(["-i".into(), src.url.clone()]);
         }
     }

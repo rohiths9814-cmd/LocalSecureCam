@@ -131,6 +131,8 @@ url = "rtsp://192.168.31.196:554/"
 # record_hours = "18:00-08:00"  # only record in these hours (replaces autostart)
 # audio = true               # record sound too, if the camera has a microphone
 # backup = false             # don't copy this camera's clips to the backup
+# person_rotate = 270        # camera mounted sideways: turn the picture (degrees
+#                            # clockwise) so people stand upright before checking
 # enabled = false            # ignore this camera without deleting its settings
 
 [[cameras]]

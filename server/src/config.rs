@@ -86,6 +86,10 @@ pub struct CameraConfig {
     /// Copy this camera's clips to the backup remote (when backup is on).
     #[serde(default = "yes")]
     pub backup: bool,
+    /// Turn the picture this many degrees clockwise before looking for people,
+    /// for a camera mounted sideways or upside down (0, 90, 180 or 270).
+    #[serde(default)]
+    pub person_rotate: u16,
 }
 
 impl CameraConfig {
@@ -510,6 +514,12 @@ impl Config {
             if !seen.insert(c.id.clone()) {
                 return Err(format!("camera id {:?} is used twice", c.id));
             }
+            if ![0, 90, 180, 270].contains(&c.person_rotate) {
+                return Err(format!(
+                    "camera {:?}: person_rotate must be 0, 90, 180 or 270",
+                    c.id
+                ));
+            }
         }
         if self.recording.segment_seconds < 10 {
             return Err("recording.segment_seconds must be at least 10".into());
@@ -587,9 +597,10 @@ impl Config {
         if self.export.max_minutes == 0 {
             return Err("export.max_minutes must be at least 1".into());
         }
-        if a.enabled && a.telegram.is_none() && a.ntfy.is_none() {
+        if a.enabled && a.telegram.is_none() && a.ntfy.is_none() && a.fcm.is_none() {
             return Err(
-                "alerts are enabled but neither [alerts.telegram] nor [alerts.ntfy] is set".into(),
+                "alerts are enabled but none of [alerts.telegram], [alerts.ntfy] or [alerts.fcm] is set"
+                    .into(),
             );
         }
         Ok(())
@@ -689,5 +700,19 @@ mod tests {
         cfg.expand_env(&|_| Some("x".into())).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.cameras.len(), 2);
+    }
+
+    #[test]
+    fn phone_app_alone_is_enough_for_alerts() {
+        let top = "recordings_dir = \"/tmp/rec\"\n";
+        let base = "[[cameras]]\nid = \"c1\"\nurl = \"rtsp://10.0.0.2/\"\n";
+        let off: Config =
+            toml::from_str(&format!("{top}[alerts]\nenabled = true\n{base}")).unwrap();
+        assert!(off.validate().unwrap_err().contains("[alerts.fcm]"));
+        let fcm: Config = toml::from_str(&format!(
+            "{top}[alerts]\nenabled = true\n[alerts.fcm]\nservice_account = \"/x.json\"\n{base}"
+        ))
+        .unwrap();
+        fcm.validate().unwrap();
     }
 }
