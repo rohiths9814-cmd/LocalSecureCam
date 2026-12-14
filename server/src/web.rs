@@ -41,6 +41,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/cameras", get(list_cameras))
         .route("/api/cameras/{id}/start", post(start_camera))
         .route("/api/cameras/{id}/stop", post(stop_camera))
+        .route("/api/cameras/{id}/audio", post(set_audio))
         .route("/api/cameras/{id}/dates", get(dates))
         .route("/api/cameras/{id}/recordings", get(recordings))
         .route("/api/cameras/{id}/recordings/{file}", get(recording_file))
@@ -424,8 +425,34 @@ fn camera_info(app: &App, c: &Camera) -> CameraInfo {
         motion_enabled: app.cfg.motion_on(&c.cfg),
         last_motion: c.last_motion(),
         schedule: c.cfg.record_hours.clone(),
-        audio: c.cfg.audio,
+        audio: c.audio(),
     }
+}
+
+#[derive(Deserialize)]
+struct AudioBody {
+    on: bool,
+}
+
+/// Turns a camera's sound recording on or off. Takes effect at once (the
+/// recording restarts) and is remembered across restarts.
+async fn set_audio(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<AudioBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let c = camera(&app, &id)?;
+    c.set_audio(body.on);
+    let warning = crate::camera::save_audio(&app.cfg, &id, body.on)
+        .err()
+        .map(|e| {
+            tracing::warn!("[{id}] couldn't save the sound setting: {e}");
+            format!(
+                "couldn't save the setting in {}, so it lasts until the app restarts",
+                app.cfg.state_dir().display()
+            )
+        });
+    Ok(Json(json!({ "audio": c.audio(), "warning": warning })))
 }
 
 async fn list_cameras(State(app): State<Shared>) -> Json<Vec<CameraInfo>> {

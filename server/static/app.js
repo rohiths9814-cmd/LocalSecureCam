@@ -94,6 +94,12 @@ function renderCameraHeader() {
   btn.textContent = c.enabled ? 'Stop recording' : 'Start recording';
   btn.className = c.enabled ? 'danger' : '';
   $('schedule').textContent = c.schedule ? `Records ${c.schedule}` : '';
+  const snd = $('toggle-audio');
+  snd.setAttribute('aria-pressed', String(c.audio));
+  snd.textContent = c.audio ? 'Sound on' : 'Sound off';
+  snd.title = c.audio
+    ? 'Click to stop recording sound. The current clip ends and a new one starts.'
+    : 'Click to record sound too, if the camera has a microphone. The current clip ends and a new one starts.';
   $('last-motion').textContent = c.motionEnabled
     ? (c.lastMotion ? `Last motion ${c.lastMotion.slice(0, 10) === todayStr() ? hhmm(c.lastMotion) : c.lastMotion.replace('T', ' ').slice(0, 16)}` : 'No motion yet')
     : '';
@@ -123,6 +129,24 @@ async function toggleRecording() {
     alert(e.message);
   }
   $('toggle-rec').disabled = false;
+  refreshCameras();
+}
+
+async function toggleAudio() {
+  const c = camera();
+  if (!c) return;
+  $('toggle-audio').disabled = true;
+  try {
+    const r = await api(`${base()}/audio`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on: !c.audio }),
+    });
+    if (r && r.warning) alert(`Changed, but ${r.warning}.`);
+  } catch (e) {
+    alert(e.message);
+  }
+  $('toggle-audio').disabled = false;
   refreshCameras();
 }
 
@@ -531,6 +555,7 @@ async function init() {
     try { await api('/logout', { method: 'POST' }); } finally { location.href = '/login'; }
   });
   $('toggle-rec').addEventListener('click', toggleRecording);
+  $('toggle-audio').addEventListener('click', toggleAudio);
   $('date').addEventListener('change', loadDay);
   $('motion-only').addEventListener('change', renderClips);
   $('timeline').addEventListener('click', playFromTimeline);

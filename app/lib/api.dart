@@ -23,7 +23,8 @@ class Camera {
         enabled = j['enabled'] as bool,
         live = j['live'] as bool,
         lastMotion = j['lastMotion'] as String?,
-        schedule = j['schedule'] as String?;
+        schedule = j['schedule'] as String?,
+        audio = (j['audio'] as bool?) ?? false;
   final String id;
   final String name;
   final String status;
@@ -31,6 +32,7 @@ class Camera {
   final bool live;
   final String? lastMotion;
   final String? schedule;
+  final bool audio;
 }
 
 class Clip {
@@ -198,6 +200,13 @@ class Api {
 
   Future<Map<String, dynamic>> health() async =>
       (await _get('/api/health')) as Map<String, dynamic>;
+
+  /// Turns sound recording on or off for a camera. Returns a warning if the
+  /// server couldn't save the choice.
+  Future<String?> setAudio(String id, bool on) async {
+    final r = await _post('${_cam(id)}/audio', {'on': on}) as Map<String, dynamic>;
+    return r['warning'] as String?;
+  }
 
   /// Returns a warning if the server couldn't save the choice.
   Future<String?> setArmed(bool armed) async {

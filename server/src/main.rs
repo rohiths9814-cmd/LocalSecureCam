@@ -232,7 +232,7 @@ async fn test_alert(cfg: Arc<Config>, camera_id: Option<String>) {
     let alerts = alerts::Alerts::new(cfg.clone());
     let cam = match camera_id {
         Some(id) => match cfg.cameras.iter().find(|c| c.id == id) {
-            Some(c) => Some(Camera::new(c.clone())),
+            Some(c) => Some(Camera::new(c.clone(), c.audio)),
             None => {
                 eprintln!("No camera with id {id:?} in the config.");
                 std::process::exit(1);
@@ -255,7 +255,11 @@ async fn run(cfg: Arc<Config>) {
     let app = Arc::new(web::App {
         finisher: finisher.clone(),
         exporter: export::Exporter::new(),
-        cameras: cfg.cameras.iter().cloned().map(Camera::new).collect(),
+        cameras: cfg
+            .cameras
+            .iter()
+            .map(|c| Camera::new(c.clone(), camera::initial_audio(&cfg, c)))
+            .collect(),
         auth: auth::Auth::new(cfg.auth.clone()),
         cfg: cfg.clone(),
         alerts: alerts.clone(),

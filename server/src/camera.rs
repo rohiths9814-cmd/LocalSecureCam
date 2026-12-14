@@ -7,10 +7,10 @@ use crate::config::{CameraConfig, Config};
 use crate::motion::{self, MotionEvent, Tracker};
 use crate::storage::storage_ready;
 use chrono::{Duration as ChronoDuration, Local, NaiveDateTime};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -45,13 +45,19 @@ pub struct Camera {
     restarts: AtomicU64,
     /// Last error ffmpeg reported, with passwords hidden.
     last_error: Mutex<Option<(NaiveDateTime, String)>>,
+    /// Record sound. Starts from the config, and the dashboard can change it.
+    audio: AtomicBool,
+    /// Asks the recorder to restart ffmpeg so a changed setting takes effect.
+    restart: tokio::sync::Notify,
 }
 
 impl Camera {
-    pub fn new(cfg: CameraConfig) -> Arc<Camera> {
+    pub fn new(cfg: CameraConfig, audio: bool) -> Arc<Camera> {
         let (wanted, _) = watch::channel(false);
         Arc::new(Camera {
             cfg,
+            audio: AtomicBool::new(audio),
+            restart: tokio::sync::Notify::new(),
             status: Mutex::new(Status::Stopped),
             live_ready: Mutex::new(false),
             wanted,
@@ -122,6 +128,17 @@ impl Camera {
     }
     pub fn stop(&self) {
         self.wanted.send_replace(false);
+    }
+    pub fn audio(&self) -> bool {
+        self.audio.load(Ordering::SeqCst)
+    }
+    /// Turns sound recording on or off. A running recording restarts with
+    /// the new setting (the current clip is closed cleanly first).
+    pub fn set_audio(&self, on: bool) {
+        if self.audio.swap(on, Ordering::SeqCst) != on {
+            tracing::info!("[{}] sound {}", self.id(), if on { "on" } else { "off" });
+            self.restart.notify_waiters();
+        }
     }
 
     /// Saves the current motion event if it has gone quiet (or unconditionally with `force`).
@@ -313,6 +330,7 @@ fn prepare_live_dir(cfg: &Config, cam: &str) -> Option<PathBuf> {
 fn record_command(
     cfg: &Config,
     cam: &CameraConfig,
+    audio: bool,
     out_dir: &Path,
     live: Option<&Path>,
 ) -> Command {
@@ -343,7 +361,7 @@ fn record_command(
         .map(String::from),
     );
     args.extend(["-i".into(), cam.url.clone()]);
-    let streams = stream_args(cam);
+    let streams = stream_args(audio);
     args.extend(streams.clone());
     args.extend(
         [
@@ -401,11 +419,11 @@ fn record_command(
 }
 
 /// Which streams to keep: the video as-is, plus the sound converted to AAC
-/// when `audio = true` (camera audio is often G.711, which MP4 can't hold).
+/// when sound is on (camera audio is often G.711, which MP4 can't hold).
 /// The `?` keeps a camera without a microphone working.
-fn stream_args(cam: &CameraConfig) -> Vec<String> {
+fn stream_args(audio: bool) -> Vec<String> {
     let mut a: Vec<String> = ["-map", "0:v:0", "-c:v", "copy"].map(String::from).to_vec();
-    if cam.audio {
+    if audio {
         a.extend(
             [
                 "-map", "0:a:0?", "-c:a", "aac", "-b:a", "64k", "-ar", "16000",
@@ -464,15 +482,16 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
         let live = prepare_live_dir(&cfg, &id);
 
         cam.set_status(Status::Starting);
-        let mut child = match record_command(&cfg, &cam.cfg, &out_dir, live.as_deref()).spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("[{id}] can't start ffmpeg ({}): {e}", cfg.ffmpeg.display());
-                cam.set_status(Status::Reconnecting);
-                sleep_unless_stopped(reconnect, &mut rx).await;
-                continue;
-            }
-        };
+        let mut child =
+            match record_command(&cfg, &cam.cfg, cam.audio(), &out_dir, live.as_deref()).spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!("[{id}] can't start ffmpeg ({}): {e}", cfg.ffmpeg.display());
+                    cam.set_status(Status::Reconnecting);
+                    sleep_unless_stopped(reconnect, &mut rx).await;
+                    continue;
+                }
+            };
         tracing::info!(
             "[{id}] recording {} to {}",
             redact(&cam.cfg.url),
@@ -506,6 +525,7 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
             tokio::select! {
                 _ = child.wait() => break Ended::Exited,
                 r = rx.changed() => if r.is_err() || !*rx.borrow() { break Ended::Stopped },
+                _ = cam.restart.notified() => break Ended::Restart("sound setting changed"),
                 _ = tick.tick() => {
                     if hb.silent_for() > stall {
                         break Ended::Stalled;
@@ -549,6 +569,52 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
             }
         }
     }
+}
+
+// ===================== saved camera settings =====================
+
+/// Sound on/off per camera, as changed from the dashboard. Kept in
+/// `<state_dir>/cameras.json` so it survives restarts; a camera not in the
+/// file uses `audio` from the config.
+#[derive(Serialize, Deserialize, Default)]
+struct SavedCameras {
+    #[serde(default)]
+    audio: std::collections::BTreeMap<String, bool>,
+}
+
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn saved_path(cfg: &Config) -> PathBuf {
+    cfg.state_dir().join("cameras.json")
+}
+
+fn load_saved(cfg: &Config) -> SavedCameras {
+    std::fs::read_to_string(saved_path(cfg))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Sound setting each camera starts with: the saved choice, else the config.
+pub fn initial_audio(cfg: &Config, cam: &CameraConfig) -> bool {
+    load_saved(cfg)
+        .audio
+        .get(&cam.id)
+        .copied()
+        .unwrap_or(cam.audio)
+}
+
+/// Saves a camera's sound setting. The change applies even if this fails;
+/// it just won't survive a restart.
+pub fn save_audio(cfg: &Config, cam: &str, on: bool) -> std::io::Result<()> {
+    let _guard = SAVE_LOCK.lock().unwrap();
+    let mut saved = load_saved(cfg);
+    saved.audio.insert(cam.to_string(), on);
+    let dir = cfg.state_dir();
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join("cameras.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&saved)?)?;
+    std::fs::rename(tmp, saved_path(cfg))
 }
 
 // ===================== motion =====================

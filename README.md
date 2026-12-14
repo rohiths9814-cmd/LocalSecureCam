@@ -184,7 +184,7 @@ This shows footage wasn't changed after it was recorded. It can't stop someone w
 
 ## Sound
 
-Set `audio = true` on a camera that has a microphone. Sound is converted to AAC (64 kbit/s, 16 kHz), which costs a little CPU; video is still copied as-is. A camera without sound just records video. Recording sound may be restricted where you live, especially facing a street or a neighbour's property, so check the rules before turning it on.
+Turn sound on or off for each camera with the **Sound** button on the dashboard, or from the camera's menu in the phone app. The change applies straight away (the current clip ends and a new one starts) and is remembered across restarts, in `cameras.json` in the state folder. `audio = true` in the config sets where a camera starts before you've used the button. Sound is converted to AAC (64 kbit/s, 16 kHz), which costs a little CPU; video is still copied as-is. A camera without sound just records video. Recording sound may be restricted where you live, especially facing a street or a neighbour's property, so check the rules before turning it on.
 
 ## Off-site backup
 
@@ -282,6 +282,7 @@ All `/api` routes need a signed-in session. Changing requests (`POST`) also need
 | POST | `/api/alerts/arm`, `/api/alerts/disarm` | Turn motion alerts on or pause them |
 | GET | `/api/cameras` | Cameras with status, live availability, last motion |
 | POST | `/api/cameras/{id}/start` | Start recording |
+| POST | `/api/cameras/{id}/audio` | Turn sound on or off, body `{"on": true}` |
 | POST | `/api/cameras/{id}/stop` | Stop recording |
 | GET | `/api/cameras/{id}/dates` | Days that have recordings |
 | GET | `/api/cameras/{id}/recordings?date=YYYY-MM-DD` | Clips for a day, with motion flags |

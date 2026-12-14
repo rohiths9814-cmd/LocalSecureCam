@@ -75,6 +75,7 @@ main { display: grid; gap: 16px; padding: 16px; max-width: 1100px; margin: 0 aut
 #export-msg a, #export-msg a:visited { color: var(--accent); margin-left: 8px; }
 .bad-text { color: #ffb1b1; }
 #arm[aria-pressed="false"] { border-color: #6b5a2a; color: #ffd98a; }
+#toggle-audio[aria-pressed="false"] { color: #9aa4b2; }
 .alerts-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }
 .alerts-row p { flex: 1; margin: 0; min-width: 220px; }
 body.login { display: grid; place-items: center; min-height: 100vh; padding: 16px; }
