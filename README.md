@@ -43,7 +43,9 @@ cd LocalSecureCam
 
 The script installs ffmpeg and Rust, builds the server, copies the example settings to `/etc/localsecurecam/config.toml` and opens them in nano for your camera addresses, asks you to choose the dashboard password, checks the settings and starts the service as your user. The first build takes 15 to 30 minutes on a Pi. At the end it prints the dashboard address.
 
-To update later, run `git pull` and then `./scripts/install.sh` again. It keeps your settings and password, rebuilds and restarts the service.
+After you change the settings (`/etc/localsecurecam/config.toml` or `/etc/localsecurecam/env`), run `./scripts/restart.sh`. It checks the settings, sets up the service if it isn't there yet and restarts it, without rebuilding. If the settings have a mistake it shows the line and leaves the running service alone.
+
+To update the program itself, run `git pull` and then `./scripts/install.sh` again. It keeps your settings and password, rebuilds and restarts the service.
 
 ### The recording drive
 
@@ -61,7 +63,7 @@ Add a line to `/etc/fstab` with that UUID and type, for example:
 UUID=1234-ABCD  /mnt/cctv  ext4  defaults,nofail  0  2
 ```
 
-Then `sudo mount -a`, and run `./scripts/install.sh` again so it makes the recordings folder with the right owner. A drive formatted as ext4 works best; to encrypt it, see "Encrypting the drive" below.
+Then `sudo mount -a`, and run `./scripts/restart.sh` so it makes the recordings folder with the right owner. A drive formatted as ext4 works best; to encrypt it, see "Encrypting the drive" below.
 
 ### Step by step
 
@@ -265,7 +267,7 @@ What it protects, honestly: with the key file on the SD card, someone who takes 
 - **Behind a reverse proxy with HTTPS**: set `auth.secure_cookies = true`. The login lockout counts by client IP, which will be the proxy's address.
 - **ffmpeg version**: motion detection needs ffmpeg 4.1 or newer (Raspberry Pi OS Bullseye and later are fine).
 - **Per-camera settings**: `keep_days`, `motion`, `motion_threshold`, `motion_alerts`, `autostart`, `record_hours`, `audio` and `enabled` can be set on each `[[cameras]]` block. See `config.example.toml`.
-- **Adding a camera**: add a `[[cameras]]` block and run `sudo systemctl restart localsecurecam`. No rebuild is needed.
+- **Adding a camera**: add a `[[cameras]]` block and run `./scripts/restart.sh`. No rebuild is needed.
 - **Thumbnails and the hash chain** can be turned off with `recording.thumbnails = false` and `recording.hash_chain = false`.
 - Log detail: `LSC_LOG=debug` in the env file.
 
