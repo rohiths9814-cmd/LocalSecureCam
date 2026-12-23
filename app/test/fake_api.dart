@@ -182,6 +182,7 @@ class FakeApi implements Api {
           'onMotion': true,
           'armed': true,
           'home': false,
+          'summaryTime': '07:00',
           'lastSent': _at(16, 42),
         },
         'backup': {

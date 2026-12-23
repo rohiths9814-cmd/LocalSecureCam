@@ -20,6 +20,7 @@ mod motion;
 mod presence;
 mod sightings;
 mod storage;
+mod summary;
 mod web;
 mod zones;
 
@@ -276,6 +277,14 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
             if a.on_camera_offline { "yes" } else { "no" },
             if a.on_storage { "yes" } else { "no" },
         );
+        println!(
+            "             morning summary: {}",
+            if a.summary_time.trim().is_empty() {
+                "off".to_string()
+            } else {
+                format!("{} (the app can change it)", a.summary_time.trim())
+            }
+        );
     }
     let d = &cfg.detection;
     if d.enabled {
@@ -426,6 +435,11 @@ async fn run(cfg: Arc<Config>) {
     if cfg.alerts.enabled {
         tracing::info!("alerts on, via {}", alerts.services().join(" and "));
         workers.push(tokio::spawn(alerts.clone().watch(app.cameras.clone())));
+        let t = alerts.summary.time();
+        if !t.is_empty() {
+            tracing::info!("morning summary at {t}");
+        }
+        workers.push(tokio::spawn(summary::run(app.clone())));
     }
 
     // Save motion events once they go quiet.

@@ -43,6 +43,7 @@ void main() {
     await tester.tap(find.text('System'));
     await settle(tester);
     expect(find.text('Everything is working'), findsOneWidget);
+    expect(find.text('Morning summary'), findsOneWidget);
     await tester.scrollUntilVisible(find.text('Sign out'), 300,
         scrollable: find.byType(Scrollable).last);
     expect(find.text('Sign out'), findsOneWidget);

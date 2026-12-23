@@ -841,22 +841,41 @@ impl Finisher {
 /// yet. Zero when backup is off or the camera is no longer in the config, so
 /// cleanup is free to delete the folder.
 pub fn unsaved_clips(cfg: &Config, camera: &str, folder: &Path) -> usize {
+    backup_counts(cfg, camera, folder, None).1
+}
+
+/// Clips in a camera's day folder that started inside `window` (or any
+/// time): how many are backed up, and how many backup should copy but
+/// hasn't yet. Both zero when backup is off for the camera.
+pub fn backup_counts(
+    cfg: &Config,
+    camera: &str,
+    folder: &Path,
+    window: Option<(NaiveDateTime, NaiveDateTime)>,
+) -> (usize, usize) {
     if !cfg.backup.enabled {
-        return 0;
+        return (0, 0);
     }
     if !cfg.cameras.iter().any(|c| c.id == camera && c.backup) {
-        return 0;
+        return (0, 0);
     }
     let Ok(entries) = std::fs::read_dir(folder) else {
-        return 0;
+        return (0, 0);
     };
     let done = backed_up_in(folder);
-    let len = ChronoDuration::seconds(cfg.recording.segment_seconds as i64);
-    let mut events: HashMap<NaiveDate, Vec<crate::motion::MotionEvent>> = HashMap::new();
-    entries
+    let inside =
+        |n: &str| segment_start(n).is_some_and(|t| window.is_none_or(|(a, b)| t >= a && t < b));
+    let names: Vec<String> = entries
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| !done.contains(n) && in_backup_hours(cfg, n))
+        .filter(|n| inside(n))
+        .collect();
+    let saved = names.iter().filter(|n| done.contains(*n)).count();
+    let len = ChronoDuration::seconds(cfg.recording.segment_seconds as i64);
+    let mut events: HashMap<NaiveDate, Vec<crate::motion::MotionEvent>> = HashMap::new();
+    let waiting = names
+        .iter()
+        .filter(|n| !done.contains(*n) && in_backup_hours(cfg, n))
         .filter(|n| {
             let Some(start) = segment_start(n) else {
                 return false;
@@ -871,7 +890,8 @@ pub fn unsaved_clips(cfg: &Config, camera: &str, folder: &Path) -> usize {
                 .iter()
                 .any(|ev| ev.start < end && ev.end >= start)
         })
-        .count()
+        .count();
+    (saved, waiting)
 }
 
 /// Pause before trying a clip again after `failures` failed uploads in a

@@ -91,6 +91,8 @@ pub struct Alerts {
     presence: Option<Arc<crate::presence::Presence>>,
     /// Phones that turned on app alerts.
     pub phones: Phones,
+    /// When the morning summary goes out.
+    pub summary: crate::summary::Summary,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -167,6 +169,7 @@ impl Alerts {
             fcm,
             presence: crate::presence::Presence::new(&cfg.home),
             phones: Phones::load(cfg.state_dir().join("push_tokens.json")),
+            summary: crate::summary::Summary::new(&cfg),
             tx,
             client,
             last_motion: Mutex::new(HashMap::new()),

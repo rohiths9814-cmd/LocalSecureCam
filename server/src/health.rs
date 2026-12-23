@@ -65,6 +65,8 @@ pub struct AlertsHealth {
     pub armed: bool,
     /// True while you're home (alerts paused); None when [home] isn't set up.
     pub home: Option<bool>,
+    /// When the morning summary goes out, like "07:00"; "" when it's off.
+    pub summary_time: String,
     #[serde(flatten)]
     pub log: AlertLog,
 }
@@ -243,6 +245,7 @@ pub fn system_health(
             on_motion: cfg.alerts.on_motion,
             armed: alerts.armed(),
             home: alerts.home(),
+            summary_time: alerts.summary.time(),
             log: alerts.log(),
         },
         backup,

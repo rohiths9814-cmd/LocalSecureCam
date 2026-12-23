@@ -268,6 +268,9 @@ pub struct AlertsConfig {
     pub low_disk_percent: u64,
     /// Attach a picture from the camera.
     pub snapshot: bool,
+    /// Send a summary of the last 24 hours at this time each day, e.g.
+    /// "07:00". Empty turns it off. The app can change it.
+    pub summary_time: String,
     pub telegram: Option<TelegramConfig>,
     pub ntfy: Option<NtfyConfig>,
     /// Push notifications to the LocalSecureCam phone app, through Firebase.
@@ -286,6 +289,7 @@ impl Default for AlertsConfig {
             offline_after_minutes: 2,
             low_disk_percent: 10,
             snapshot: true,
+            summary_time: "07:00".to_string(),
             telegram: None,
             ntfy: None,
             fcm: None,
@@ -594,6 +598,14 @@ impl Config {
             return Err("retention.keep_days must be at least 1".into());
         }
         let a = &self.alerts;
+        if !a.summary_time.trim().is_empty()
+            && crate::summary::parse_time(&a.summary_time).is_none()
+        {
+            return Err(format!(
+                "alerts.summary_time {:?} should look like \"07:00\", or \"\" for none",
+                a.summary_time
+            ));
+        }
         if !a.motion_hours.trim().is_empty() && Hours::parse(&a.motion_hours).is_none() {
             return Err(format!(
                 "alerts.motion_hours {:?} should look like \"22:00-06:00\"",

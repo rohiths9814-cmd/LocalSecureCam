@@ -184,6 +184,22 @@ A camera that sees a road or a neighbour's yard sends alerts for every passer-by
 - People seen outside every zone show in the log as `nobody seen (1 outside the watch zones)`.
 - Zones are saved in `cameras.json` in the state folder and survive restarts. `POST /api/cameras/{id}/zones` with `{"zones":[{"x":0.1,"y":0.5,"w":0.5,"h":0.4}]}` (fractions of the picture) sets them; an empty list clears them.
 
+### Morning summary
+
+With alerts on, the Pi sends one quiet alert each morning (07:00 by default) about the last 24 hours:
+
+```
+Morning summary: a person was seen
+Seen: Front gate 02:40.
+Both cameras are recording.
+Backup: 38 clips saved to the cloud.
+Drive 64% free.
+```
+
+- The title says **all quiet**, **a person was seen**, or **needs a look** when a camera isn't recording, the drive is missing or nearly full, or backups are stuck.
+- Change the time or turn it off in the app (**System > Morning summary**), which also has **Send one now**. Or set `summary_time` under `[alerts]` (`""` turns it off); the app's choice wins and is kept in `summary.json` in the state folder.
+- It comes even while you're home or alerts are paused, since it's quiet and only once a day. If the Pi was off at that time, it is sent when the Pi comes back, up to two hours late.
+
 ### Pause alerts while you're home
 
 List your phones under `[home]` and motion and person alerts stop while any of them is on the home Wi-Fi. Recording carries on, and camera and drive alerts still come. Person checks stop too, which saves the Pi's CPU.

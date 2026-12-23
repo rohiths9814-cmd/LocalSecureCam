@@ -71,6 +71,7 @@ motion_cooldown_minutes = 10 # at most one motion alert per camera in this time
 offline_after_minutes = 2
 low_disk_percent = 10
 snapshot = true              # attach a picture
+summary_time = "07:00"       # a quiet summary of the last 24 hours each morning; "" = off
 
 # [alerts.telegram]
 # bot_token = "${TELEGRAM_BOT_TOKEN}"

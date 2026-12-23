@@ -68,6 +68,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/alerts/test", post(test_alert))
         .route("/api/alerts/arm", post(arm))
         .route("/api/alerts/disarm", post(disarm))
+        .route("/api/alerts/summary", post(set_summary_time))
+        .route("/api/alerts/summary/send", post(send_summary))
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_login));
 
@@ -401,6 +403,49 @@ async fn test_alert(
 async fn set_armed(app: &App, armed: bool) -> Json<serde_json::Value> {
     let warning = app.alerts.set_armed(armed).err();
     Json(json!({ "armed": app.alerts.armed(), "warning": warning }))
+}
+
+#[derive(Deserialize)]
+struct SummaryBody {
+    /// "07:00", or "" to turn it off.
+    time: String,
+}
+
+/// Sets when the morning summary goes out, or turns it off.
+async fn set_summary_time(
+    State(app): State<Shared>,
+    Json(body): Json<SummaryBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let warning = app
+        .alerts
+        .summary
+        .set_time(&body.time)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "the time should look like 07:00"))?;
+    Ok(Json(
+        json!({ "time": app.alerts.summary.time(), "warning": warning }),
+    ))
+}
+
+/// Sends the summary of the last 24 hours now, and returns its text.
+async fn send_summary(State(app): State<Shared>) -> Result<Json<serde_json::Value>, ApiError> {
+    if !app.alerts.summary.may_send_now() {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "one summary every 30 seconds",
+        ));
+    }
+    let (title, body) = crate::summary::build(
+        app.cfg.clone(),
+        app.cameras.clone(),
+        app.finisher.backup_status(),
+    )
+    .await;
+    let sent = app.cfg.alerts.enabled && !app.alerts.services().is_empty();
+    if sent {
+        app.alerts
+            .send(crate::summary::alert(title.clone(), body.clone()));
+    }
+    Ok(Json(json!({ "title": title, "body": body, "sent": sent })))
 }
 
 async fn arm(State(app): State<Shared>) -> Json<serde_json::Value> {

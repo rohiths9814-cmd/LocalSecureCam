@@ -369,6 +369,25 @@ class Api {
     return r['warning'] as String?;
   }
 
+  /// Sets when the morning summary goes out ("07:00"), or "" to turn it
+  /// off. Returns a warning if the server couldn't save the choice.
+  Future<String?> setSummaryTime(String time) async {
+    final r = await _post('/api/alerts/summary', {'time': time})
+        as Map<String, dynamic>;
+    return r['warning'] as String?;
+  }
+
+  /// Sends the summary of the last 24 hours now. Returns its title, text,
+  /// and whether it went out as an alert.
+  Future<({String title, String body, bool sent})> sendSummary() async {
+    final r = await _post('/api/alerts/summary/send') as Map<String, dynamic>;
+    return (
+      title: r['title'] as String,
+      body: r['body'] as String,
+      sent: r['sent'] == true,
+    );
+  }
+
   /// Returns a warning if the server couldn't save the choice.
   Future<String?> setArmed(bool armed) async {
     final r = await _post('/api/alerts/${armed ? 'arm' : 'disarm'}')
