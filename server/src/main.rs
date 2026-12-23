@@ -12,6 +12,7 @@ mod config;
 mod detect;
 mod export;
 mod fcm;
+mod finder;
 mod finisher;
 mod health;
 mod library;
@@ -387,7 +388,13 @@ async fn run(cfg: Arc<Config>) {
         started: std::time::Instant::now(),
     });
 
+    let finder = finder::Finder::new(&cfg);
+    finder.apply_saved(&app.cameras);
+
     let mut workers = Vec::new();
+    workers.push(tokio::spawn(
+        finder.run(app.cameras.clone(), alerts.clone()),
+    ));
     for cam in &app.cameras {
         workers.push(tokio::spawn(camera::run_recorder(cfg.clone(), cam.clone())));
         workers.push(tokio::spawn(camera::run_motion(

@@ -56,7 +56,7 @@ pub struct SnapshotFrom {
 impl SnapshotFrom {
     pub fn camera(cfg: &Config, cam: &Camera, delay: Duration) -> SnapshotFrom {
         SnapshotFrom {
-            url: cam.cfg.url.clone(),
+            url: cam.current_cfg().url,
             live_dir: (cfg.live.enabled && cam.live_ready()).then(|| cfg.live.dir.join(cam.id())),
             delay,
         }

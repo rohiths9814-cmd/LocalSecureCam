@@ -207,6 +207,15 @@ The dashboard's **Health** panel shows, for each camera: its state, when it last
 
 `GET /health` (no login) answers **200** when everything is fine and **503** when a camera can't record, has stopped writing video, or the drive is missing or nearly full. Point Uptime Kuma or a similar monitor at it. `GET /api/health` (login required) gives the full details.
 
+### When a camera's address changes
+
+Home routers hand out addresses that can change, for example after a power cut, and a camera at a new address stops recording. The Pi follows it:
+
+- While a camera records, the Pi notes its hardware (MAC) address and saves it in `camera_addresses.json` in the state folder.
+- If the camera can't be reached for a minute, the Pi looks for that hardware address on the network: first in its neighbour table, then by sending one tiny packet to every address in the camera's /24 network. It searches at most every 5 minutes per camera.
+- When it finds the camera at a new address, recording, motion detection, live view and pictures switch to it, a **Camera found** alert says where it went, and the Health page shows the new address. It keeps using it after a restart. config.toml isn't changed; if you edit the camera's address there, yours wins.
+- This works for cameras given by IP address on the same network as the Pi. A fixed address for each camera in the router (DHCP reservation) is still the best fix.
+
 ## Export and tamper evidence
 
 Under **Recordings**, pick a day, set **From** and **to** (playing a clip fills them in) and press **Make one video**. You get one MP4 of that range (up to `export.max_minutes`, default 120) and a text report to download. Exports are kept for `export.keep_hours` (default 24) in `recordings_dir/.exports`.

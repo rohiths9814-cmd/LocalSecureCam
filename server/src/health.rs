@@ -170,7 +170,12 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
             schedule.as_deref().unwrap_or_default()
         )),
         _ => None,
-    };
+    }
+    .or_else(|| {
+        cam.host().map(|h| {
+            format!("Found at a new address, {h}. A fixed address in your router keeps it there.")
+        })
+    });
     let (err_at, err) = cam
         .last_error()
         .map_or((None, None), |(t, e)| (Some(t), Some(e)));
