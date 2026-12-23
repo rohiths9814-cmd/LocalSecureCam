@@ -105,6 +105,15 @@ phones = []               # e.g. ["192.168.31.50"]; empty = off
 away_after_minutes = 10   # alerts come back once no phone is seen for this long
 check_every_seconds = 30  # how often the Pi looks for the phones
 
+# Tamper alerts: an urgent alert when a camera is covered, goes dark, or is
+# turned to look elsewhere. For the first learn_hours it only learns each
+# camera's normal views (day and night), so give it a full day and night.
+[tamper]
+enabled = true
+check_every_seconds = 60  # one small picture per camera per check
+learn_hours = 24
+after_checks = 3          # odd pictures in a row before an alert
+
 [export]
 max_minutes = 120   # longest range you can export as one file
 keep_hours = 24     # exported files are deleted after this long (0 = keep)

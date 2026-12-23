@@ -184,6 +184,21 @@ A camera that sees a road or a neighbour's yard sends alerts for every passer-by
 - People seen outside every zone show in the log as `nobody seen (1 outside the watch zones)`.
 - Zones are saved in `cameras.json` in the state folder and survive restarts. `POST /api/cameras/{id}/zones` with `{"zones":[{"x":0.1,"y":0.5,"w":0.5,"h":0.4}]}` (fractions of the picture) sets them; an empty list clears them.
 
+### Tamper alerts
+
+Once a minute the Pi shrinks each recording camera's picture to a tiny grey grid and compares it with the views that are normal for that camera. If the picture goes almost blank, or shows something different from usual, for 3 checks in a row, you get an urgent alert with the picture:
+
+- **Camera covered or dark:** someone covered the lens, or its night vision stopped.
+- **Camera view changed:** it was turned or knocked.
+
+A quiet alert follows when the view is back to normal. If a changed view stays for an hour, it's kept as a new normal view and you're told once, so a camera you moved on purpose stops alerting. A blank picture is never kept as normal.
+
+- For the first day (`learn_hours`, 24 by default) it only learns, so it sees both daylight and night vision. Nothing alerts during that time. The log says `learning what the camera normally sees`.
+- Brightness changes, people and animals passing don't count, since pictures are compared by their pattern and one odd picture isn't enough.
+- While a camera looks tampered with, the app and dashboard show it as a problem.
+- Learned views are kept in `tamper.json` in the state folder. Delete that file and restart to learn again, for example after re-aiming every camera.
+- Turn it off with `[tamper] enabled = false`.
+
 ### Morning summary
 
 With alerts on, the Pi sends one quiet alert each morning (07:00 by default) about the last 24 hours:

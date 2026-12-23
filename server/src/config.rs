@@ -45,6 +45,8 @@ pub struct Config {
     pub detection: DetectionConfig,
     #[serde(default)]
     pub home: HomeConfig,
+    #[serde(default)]
+    pub tamper: TamperConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -374,6 +376,30 @@ impl Default for HomeConfig {
             phones: Vec::new(),
             away_after_minutes: 10,
             check_every_seconds: 30,
+        }
+    }
+}
+
+/// Alerts when a camera is covered, goes dark, or is turned away.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TamperConfig {
+    pub enabled: bool,
+    /// How often each recording camera's picture is checked.
+    pub check_every_seconds: u64,
+    /// Hours spent learning each camera's normal views (day, night) before alerting.
+    pub learn_hours: u64,
+    /// Checks in a row that must look wrong before an alert.
+    pub after_checks: u32,
+}
+
+impl Default for TamperConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_every_seconds: 60,
+            learn_hours: 24,
+            after_checks: 3,
         }
     }
 }

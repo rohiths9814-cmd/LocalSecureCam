@@ -21,6 +21,7 @@ mod presence;
 mod sightings;
 mod storage;
 mod summary;
+mod tamper;
 mod web;
 mod zones;
 
@@ -286,6 +287,18 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
             }
         );
     }
+    let t = &cfg.tamper;
+    println!(
+        "Tamper:      {}",
+        if t.enabled {
+            format!(
+                "on (learns each camera's views for {} h, then alerts after {} odd checks {} s apart)",
+                t.learn_hours, t.after_checks, t.check_every_seconds
+            )
+        } else {
+            "off".to_string()
+        }
+    );
     let d = &cfg.detection;
     if d.enabled {
         let model_ok = d.model.is_file();
@@ -440,6 +453,16 @@ async fn run(cfg: Arc<Config>) {
             tracing::info!("morning summary at {t}");
         }
         workers.push(tokio::spawn(summary::run(app.clone())));
+    }
+    if cfg.tamper.enabled {
+        let tamper = tamper::Tamper::new(&cfg);
+        for cam in &app.cameras {
+            workers.push(tokio::spawn(tamper.clone().run(
+                cfg.clone(),
+                cam.clone(),
+                alerts.clone(),
+            )));
+        }
     }
 
     // Save motion events once they go quiet.

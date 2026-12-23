@@ -54,6 +54,8 @@ pub struct Camera {
     host: Mutex<Option<String>>,
     /// Watch zones for person detection (empty: the whole picture).
     zones: Mutex<Vec<crate::zones::Zone>>,
+    /// Set while the picture looks covered or turned away.
+    tamper: Mutex<Option<String>>,
 }
 
 impl Camera {
@@ -65,6 +67,7 @@ impl Camera {
             restart: tokio::sync::Notify::new(),
             host: Mutex::new(None),
             zones: Mutex::new(Vec::new()),
+            tamper: Mutex::new(None),
             status: Mutex::new(Status::Stopped),
             live_ready: Mutex::new(false),
             wanted,
@@ -138,6 +141,12 @@ impl Camera {
     }
     pub fn audio(&self) -> bool {
         self.audio.load(Ordering::SeqCst)
+    }
+    pub fn tamper(&self) -> Option<String> {
+        self.tamper.lock().unwrap().clone()
+    }
+    pub fn set_tamper(&self, problem: Option<String>) {
+        *self.tamper.lock().unwrap() = problem;
     }
     pub fn zones(&self) -> Vec<crate::zones::Zone> {
         self.zones.lock().unwrap().clone()

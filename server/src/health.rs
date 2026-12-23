@@ -164,6 +164,11 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
             },
             Status::Stopped => None,
         }
+        .or_else(|| {
+            (status == Status::Recording)
+                .then(|| cam.tamper())
+                .flatten()
+        })
     };
     let schedule = cam.cfg.record_hours.clone();
     let note = match (cfg.record_hours(&cam.cfg), status) {
