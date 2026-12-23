@@ -1,163 +1,228 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
+import '../api.dart';
+import '../format.dart';
 import '../theme.dart';
-import 'home.dart' show statusColor, statusText;
-import 'recordings.dart' show fmtSize;
 
-/// "5 min ago", "2 h 10 min ago", or the date and time for older ones.
-String ago(String? iso) {
-  if (iso == null) return 'never';
-  final t = DateTime.tryParse(iso);
-  if (t == null) return iso;
-  final m = DateTime.now().difference(t).inMinutes;
-  if (m < 1) return 'just now';
-  if (m < 60) return '$m min ago';
-  if (m < 24 * 60) return '${m ~/ 60} h ${m % 60} min ago';
-  return shortTime(iso);
-}
+export '../format.dart' show ago, shortTime;
 
-/// "14:32" for today, "Dec 13, 14:32" for other days.
-String shortTime(String iso) {
-  final t = DateTime.tryParse(iso);
-  if (t == null) return iso;
-  final hm =
-      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
-  final now = DateTime.now();
-  if (t.year == now.year && t.month == now.month && t.day == now.day) return hm;
-  const months = [
-    'Jan',
-    'Feb',
-    'Mar',
-    'Apr',
-    'May',
-    'Jun',
-    'Jul',
-    'Aug',
-    'Sep',
-    'Oct',
-    'Nov',
-    'Dec'
-  ];
-  return '${months[t.month - 1]} ${t.day}, $hm';
-}
-
+/// System: how the recorder, its drive, backup and alerts are doing, and
+/// this phone's sign-in.
 class HealthView extends StatelessWidget {
-  const HealthView(
-      {super.key,
-      required this.health,
-      required this.error,
-      required this.onRefresh});
+  const HealthView({
+    super.key,
+    required this.api,
+    required this.health,
+    required this.error,
+    required this.onRefresh,
+    required this.onSignOut,
+  });
+  final Api api;
   final Map<String, dynamic>? health;
   final String? error;
   final Future<void> Function() onRefresh;
+  final VoidCallback onSignOut;
 
   @override
   Widget build(BuildContext context) {
-    final h = health;
-    if (h == null) {
-      return Center(
-        child: error == null ? const CircularProgressIndicator() : Text(error!),
-      );
-    }
-    final s = h['storage'] as Map<String, dynamic>;
-    final a = h['alerts'] as Map<String, dynamic>;
-    final b = h['backup'] as Map<String, dynamic>?;
-    final ok = h['ok'] == true;
     final t = Theme.of(context).textTheme;
-    final freePct = (s['freePercent'] as num?)?.toDouble();
-    final driveOk = s['ready'] == true && s['low'] != true;
+    final h = health;
+    final children = <Widget>[
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Text('System', style: t.headlineMedium),
+      ),
+      const SizedBox(height: 14),
+    ];
 
-    return RefreshIndicator(
-      onRefresh: onRefresh,
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+    if (h == null) {
+      children.add(error == null
+          ? const Column(children: [
+              Skeleton(height: 70, radius: 22),
+              SizedBox(height: 12),
+              Skeleton(height: 150, radius: 22),
+            ])
+          : EmptyState(
+              icon: Icons.wifi_off_rounded,
+              title: "Can't reach the recorder",
+              hint: error));
+    } else {
+      final s = h['storage'] as Map<String, dynamic>;
+      final a = h['alerts'] as Map<String, dynamic>;
+      final b = h['backup'] as Map<String, dynamic>?;
+      final ok = h['ok'] == true;
+      final up = (h['uptimeSeconds'] as num?)?.toInt() ?? 0;
+      final uptime = up >= 86400
+          ? '${up ~/ 86400} d ${(up % 86400) ~/ 3600} h'
+          : '${up ~/ 3600} h ${(up % 3600) ~/ 60} min';
+      children.addAll([
+        FadeIn(
+          child: Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: (ok ? AppColors.green : AppColors.amber)
+                  .withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(22),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                    ok
+                        ? Icons.verified_user_rounded
+                        : Icons.warning_amber_rounded,
+                    color: ok ? AppColors.green : AppColors.amber,
+                    size: 30),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(ok ? 'Everything is working' : 'Needs attention',
+                          style: t.titleMedium),
+                      Text('Version ${h['version']} · running $uptime',
+                          style: t.bodySmall),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        FadeIn(index: 1, child: _StorageCard(s: s)),
+        const SizedBox(height: 14),
+        if (b != null && b['enabled'] == true) ...[
+          FadeIn(index: 2, child: _BackupCard(b: b)),
+          const SizedBox(height: 14),
+        ],
+        FadeIn(index: 3, child: _AlertsCard(a: a)),
+        const SizedBox(height: 26),
+        const SectionTitle('Cameras'),
+        for (final (i, c)
+            in (h['cameras'] as List).cast<Map<String, dynamic>>().indexed) ...[
+          FadeIn(index: i + 4, child: _CameraHealth(c: c)),
+          const SizedBox(height: 10),
+        ],
+      ]);
+    }
+
+    children.addAll([
+      const SizedBox(height: 18),
+      const SectionTitle('This phone'),
+      SoftCard(
+        padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
+        child: Column(
+          children: [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const IconBubble(
+                  icon: Icons.router_rounded, color: AppColors.accent),
+              title: const Text('Recorder',
+                  style: TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: Text(api.baseUrl),
+            ),
+            const Divider(),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const IconBubble(
+                  icon: Icons.logout_rounded, color: AppColors.red),
+              title: const Text('Sign out',
+                  style: TextStyle(
+                      fontWeight: FontWeight.w700, color: AppColors.red)),
+              subtitle: const Text('Alerts stop coming to this phone'),
+              onTap: onSignOut,
+            ),
+          ],
+        ),
+      ),
+    ]);
+
+    return SafeArea(
+      bottom: false,
+      child: RefreshIndicator(
+        onRefresh: onRefresh,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+          children: children,
+        ),
+      ),
+    );
+  }
+}
+
+class _StorageCard extends StatelessWidget {
+  const _StorageCard({required this.s});
+  final Map<String, dynamic> s;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    final ready = s['ready'] == true;
+    final free = (s['freePercent'] as num?)?.toDouble();
+    final low = s['low'] == true;
+    final color = !ready || low ? AppColors.red : AppColors.accent;
+    final total = (s['totalBytes'] as num?)?.toInt();
+    final freeBytes = (s['freeBytes'] as num?)?.toInt();
+    return SoftCard(
+      child: Row(
         children: [
-          _Tile(
-            icon:
-                ok ? Icons.verified_user_rounded : Icons.warning_amber_rounded,
-            color: ok ? AppColors.green : AppColors.red,
-            title: ok ? 'All good' : 'Needs attention',
-            subtitle: 'Recorder version ${h['version']}',
-          ),
-          const SizedBox(height: 20),
-          Text('Cameras', style: t.titleLarge),
-          const SizedBox(height: 10),
-          for (final c
-              in (h['cameras'] as List).cast<Map<String, dynamic>>()) ...[
-            _Tile(
-              icon: Icons.videocam_rounded,
-              color: statusColor(c['status'] as String),
-              title: c['name'] as String,
-              trailing: Pill(
-                label: statusText[c['status']] ?? '${c['status']}',
-                color: statusColor(c['status'] as String),
+          SizedBox(
+            width: 92,
+            height: 92,
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(
+                  begin: 0,
+                  end: ready && free != null ? (100 - free) / 100 : 0),
+              duration: const Duration(milliseconds: 900),
+              curve: Curves.easeOutCubic,
+              builder: (_, v, __) => CustomPaint(
+                painter: _Ring(value: v, color: color),
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(ready && free != null ? '${free.round()}%' : '–',
+                          style: t.titleLarge),
+                      Text('free', style: t.bodySmall?.copyWith(fontSize: 11)),
+                    ],
+                  ),
+                ),
               ),
-              subtitle: [
-                (c['note'] as String?) ??
-                    (c['wanted'] != true
-                        ? 'Stopped on purpose'
-                        : (c['problem'] as String?)),
-                'Last video ${ago(c['lastWrite'] as String?)}',
-                '${c['clipsToday']} clips today, ${fmtSize((c['bytesToday'] as num).toInt())}',
-              ].whereType<String>().join('\n'),
             ),
-            const SizedBox(height: 10),
-          ],
-          const SizedBox(height: 10),
-          Text('System', style: t.titleLarge),
-          const SizedBox(height: 10),
-          _Tile(
-            icon: Icons.sd_storage_rounded,
-            color: driveOk ? AppColors.green : AppColors.red,
-            title: 'Recording drive',
-            subtitle: s['ready'] != true
-                ? 'Not ready: not mounted, or not encrypted when that is required'
-                : '${s['freePercent']}% free · ${s['encrypted'] == true ? 'encrypted' : 'not encrypted'}',
-            footer: s['ready'] == true && freePct != null
-                ? ClipRRect(
-                    borderRadius: BorderRadius.circular(99),
-                    child: LinearProgressIndicator(
-                      value: (100 - freePct) / 100,
-                      minHeight: 8,
-                      color: driveOk ? AppColors.accent : AppColors.red,
-                    ),
-                  )
-                : null,
           ),
-          const SizedBox(height: 10),
-          if (b != null && b['enabled'] == true) ...[
-            _Tile(
-              icon: b['lastError'] != null
-                  ? Icons.cloud_off_rounded
-                  : Icons.cloud_done_rounded,
-              color: b['lastError'] != null ? AppColors.red : AppColors.green,
-              title: 'Backup',
-              subtitle: [
-                if ((b['remote'] as String?)?.isNotEmpty == true)
-                  'To ${b['remote']}',
-                '${b['uploaded']} uploaded since the recorder started',
-                'Last upload ${ago(b['lastUpload'] as String?)}',
-                if ((b['queued'] as num? ?? 0) > 0)
-                  '${b['queued']} waiting to upload',
-              ].join('\n'),
-              footer: b['lastError'] != null
-                  ? Text('Last error: ${b['lastError']}',
-                      style: const TextStyle(color: AppColors.red))
-                  : null,
+          const SizedBox(width: 18),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Recording drive', style: t.titleMedium),
+                const SizedBox(height: 4),
+                Text(
+                  !ready
+                      ? 'Not ready: not mounted, or not encrypted when that is required.'
+                      : [
+                          if (freeBytes != null && total != null)
+                            '${fmtSize(freeBytes)} free of ${fmtSize(total)}',
+                          if (low) 'Running low, old clips are removed first',
+                        ].join('\n'),
+                  style: t.bodySmall?.copyWith(height: 1.4),
+                ),
+                const SizedBox(height: 8),
+                if (ready)
+                  Pill(
+                    label:
+                        s['encrypted'] == true ? 'Encrypted' : 'Not encrypted',
+                    color: s['encrypted'] == true
+                        ? AppColors.green
+                        : AppColors.faint,
+                    icon: s['encrypted'] == true
+                        ? Icons.lock_rounded
+                        : Icons.lock_open_rounded,
+                  ),
+              ],
             ),
-            const SizedBox(height: 10),
-          ],
-          _Tile(
-            icon: a['armed'] == true
-                ? Icons.notifications_active_rounded
-                : Icons.notifications_paused_rounded,
-            color: a['enabled'] == true && a['armed'] == true
-                ? AppColors.accent
-                : AppColors.muted,
-            title: 'Alerts',
-            subtitle: a['enabled'] != true
-                ? 'Off'
-                : '${a['armed'] != true ? 'Motion alerts paused' : a['home'] == true ? 'Paused while you\'re home' : 'Motion alerts on'} · last sent ${ago(a['lastSent'] as String?)}',
           ),
         ],
       ),
@@ -165,54 +230,222 @@ class HealthView extends StatelessWidget {
   }
 }
 
-class _Tile extends StatelessWidget {
-  const _Tile({
-    required this.icon,
-    required this.color,
-    required this.title,
-    required this.subtitle,
-    this.trailing,
-    this.footer,
-  });
-  final IconData icon;
+class _Ring extends CustomPainter {
+  _Ring({required this.value, required this.color});
+  final double value;
   final Color color;
-  final String title;
-  final String subtitle;
-  final Widget? trailing;
-  final Widget? footer;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final r = Rect.fromLTWH(5, 5, size.width - 10, size.height - 10);
+    final bg = Paint()
+      ..color = AppColors.line
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 9;
+    final fg = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = 9;
+    canvas.drawArc(r, 0, 2 * math.pi, false, bg);
+    if (value > 0) {
+      canvas.drawArc(
+          r, -math.pi / 2, 2 * math.pi * value.clamp(0, 1), false, fg);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_Ring old) => old.value != value || old.color != color;
+}
+
+class _BackupCard extends StatelessWidget {
+  const _BackupCard({required this.b});
+  final Map<String, dynamic> b;
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+    final err = b['lastError'] as String?;
+    final queued = (b['queued'] as num? ?? 0).toInt();
+    return SoftCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              IconBubble(
+                icon: err != null
+                    ? Icons.cloud_off_rounded
+                    : Icons.cloud_done_rounded,
+                color: err != null ? AppColors.red : AppColors.green,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Backup', style: t.titleMedium),
+                    if ((b['remote'] as String?)?.isNotEmpty == true)
+                      Text('To ${b['remote']}', style: t.bodySmall),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              _Figure(
+                  value: ago(b['lastUpload'] as String?).replaceAll(' ago', ''),
+                  label: 'last upload'),
+              _Figure(value: '${b['uploaded']}', label: 'uploaded'),
+              _Figure(value: '$queued', label: 'waiting'),
+            ],
+          ),
+          if (err != null) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppColors.red.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Text(
+                  'Last problem${b['lastErrorAt'] != null ? ' ${ago(b['lastErrorAt'] as String?)}' : ''}: $err',
+                  style: const TextStyle(color: AppColors.red)),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _Figure extends StatelessWidget {
+  const _Figure({required this.value, required this.label});
+  final String value;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    return Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: t.titleLarge),
+          Text(label, style: t.bodySmall),
+        ],
+      ),
+    );
+  }
+}
+
+class _AlertsCard extends StatelessWidget {
+  const _AlertsCard({required this.a});
+  final Map<String, dynamic> a;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    final on = a['enabled'] == true;
+    final armed = a['armed'] == true;
+    final home = a['home'] == true;
+    final services = (a['services'] as List? ?? [])
+        .map((x) => switch (x) {
+              'app' => 'this app',
+              'telegram' => 'Telegram',
+              'ntfy' => 'ntfy',
+              _ => '$x',
+            })
+        .join(', ');
+    final state = !on
+        ? 'Off on the recorder'
+        : !armed
+            ? 'Paused'
+            : home
+                ? 'Resting while you are home'
+                : 'On';
+    return SoftCard(
+      child: Row(
+        children: [
+          IconBubble(
+            icon: on && armed && !home
+                ? Icons.notifications_active_rounded
+                : Icons.notifications_paused_rounded,
+            color: on && armed && !home ? AppColors.accent : AppColors.faint,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                IconBubble(icon: icon, color: color),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(title, style: t.titleMedium),
-                      const SizedBox(height: 2),
-                      Text(subtitle,
-                          style: t.bodyMedium
-                              ?.copyWith(color: AppColors.muted, height: 1.4)),
-                    ],
-                  ),
-                ),
-                if (trailing != null) trailing!,
+                Text('Alerts: $state', style: t.titleMedium),
+                Text(
+                    [
+                      if (services.isNotEmpty) 'Through $services',
+                      'Last sent ${ago(a['lastSent'] as String?)}',
+                    ].join(' · '),
+                    style: t.bodySmall),
               ],
             ),
-            if (footer != null) ...[const SizedBox(height: 12), footer!],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CameraHealth extends StatelessWidget {
+  const _CameraHealth({required this.c});
+  final Map<String, dynamic> c;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    final status = c['status'] as String;
+    final color = statusColor(status);
+    final note = (c['note'] as String?) ??
+        (c['wanted'] != true
+            ? 'Stopped on purpose'
+            : (c['problem'] as String?));
+    return SoftCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              IconBubble(icon: Icons.videocam_rounded, color: color, size: 38),
+              const SizedBox(width: 12),
+              Expanded(child: Text(c['name'] as String, style: t.titleMedium)),
+              Pill(
+                label: statusText[status] ?? status,
+                color: color,
+                pulse: status == 'RECORDING',
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              _Figure(value: '${c['clipsToday']}', label: 'clips today'),
+              _Figure(
+                  value: fmtSize((c['bytesToday'] as num).toInt()),
+                  label: 'recorded today'),
+              _Figure(
+                  value: ago(c['lastWrite'] as String?).replaceAll(' ago', ''),
+                  label: 'last video'),
+            ],
+          ),
+          if (note != null) ...[
+            const SizedBox(height: 10),
+            Text(note, style: t.bodySmall?.copyWith(color: AppColors.amber)),
           ],
-        ),
+        ],
       ),
     );
   }

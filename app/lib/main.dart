@@ -49,6 +49,21 @@ class _StartScreenState extends State<StartScreen> {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      const Scaffold(body: Center(child: CircularProgressIndicator()));
+  Widget build(BuildContext context) => Scaffold(
+        body: Container(
+          decoration: const BoxDecoration(gradient: AppColors.inkGradient),
+          child: Center(
+            child: Container(
+              width: 72,
+              height: 72,
+              decoration: BoxDecoration(
+                gradient: AppColors.heroGradient,
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: const Icon(Icons.shield_rounded,
+                  color: Colors.white, size: 38),
+            ),
+          ),
+        ),
+      );
 }
