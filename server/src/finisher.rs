@@ -509,8 +509,10 @@ pub struct Finisher {
     backup_tx: Option<mpsc::Sender<BackupJob>>,
     /// Clips waiting for upload, so a slow upload isn't queued twice.
     queued: Mutex<HashSet<PathBuf>>,
-    /// Clips whose upload failed, and when (retried after a pause).
-    failed: Mutex<HashMap<PathBuf, Instant>>,
+    /// Clips whose upload failed: when, and how many times in a row. Each
+    /// is tried again after a pause that doubles with every failure, so one
+    /// clip that keeps failing can't hold up the others.
+    failed: Mutex<HashMap<PathBuf, (Instant, u32)>>,
     status: Mutex<BackupStatus>,
 }
 
@@ -568,13 +570,23 @@ impl Finisher {
             return;
         }
         let mut tick = tokio::time::interval(Duration::from_secs(20));
+        let mut last_catch_up: Option<Instant> = None;
         loop {
             tick.tick().await;
             if !crate::storage::storage_ready(&self.cfg) {
                 continue;
             }
+            // Every 10 minutes, a look at older days too.
+            let catch_up = self.backup_tx.is_some()
+                && last_catch_up.is_none_or(|t| t.elapsed() >= Duration::from_secs(600));
+            if catch_up {
+                last_catch_up = Some(Instant::now());
+            }
             for cam in &cameras {
                 self.finish_camera(cam).await;
+                if catch_up {
+                    self.catch_up_backups(cam);
+                }
             }
         }
     }
@@ -629,6 +641,30 @@ impl Finisher {
         }
     }
 
+    /// Clips from a few days back that never made it up (the Pi was off,
+    /// or uploads kept failing) are queued again.
+    fn catch_up_backups(&self, cam: &Camera) {
+        let today = Local::now().date_naive();
+        // or uploads kept failing) are tried again too.
+        for back in (2..=BACKUP_CATCH_UP_DAYS).rev() {
+            let day = today - ChronoDuration::days(back);
+            let folder = date_dir(&self.cfg.recordings_dir, cam.id(), day);
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            let backed_up = backed_up_in(&folder);
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| segment_start(n).is_some() && !backed_up.contains(n))
+                .collect();
+            names.sort();
+            for name in names {
+                self.maybe_backup(cam, &folder, &name, day);
+            }
+        }
+    }
+
     fn maybe_backup(&self, cam: &Camera, folder: &Path, name: &str, day: NaiveDate) {
         let path = folder.join(name);
         if self.queued.lock().unwrap().contains(&path) {
@@ -639,7 +675,7 @@ impl Finisher {
             .lock()
             .unwrap()
             .get(&path)
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+            .is_some_and(|(t, n)| t.elapsed() < retry_pause(*n))
         {
             return;
         }
@@ -705,6 +741,11 @@ impl Finisher {
                 "3",
                 "--low-level-retries",
                 "5",
+                // A connection that goes quiet fails in minutes, not an hour.
+                "--timeout",
+                "2m",
+                "--contimeout",
+                "30s",
                 "--stats",
                 "0",
                 "-q",
@@ -712,7 +753,8 @@ impl Finisher {
             if !b.bandwidth_limit.trim().is_empty() {
                 cmd.arg("--bwlimit").arg(b.bandwidth_limit.trim());
             }
-            let result = run_rclone(cmd, Duration::from_secs(3600)).await;
+            let size = std::fs::metadata(&job.local).map_or(0, |m| m.len());
+            let result = run_rclone(cmd, upload_limit(size)).await;
             self.queued.lock().unwrap().remove(&job.local);
             let mut st = self.status.lock().unwrap();
             match result {
@@ -747,10 +789,10 @@ impl Finisher {
                     }
                 }
                 Err(e) => {
-                    self.failed
-                        .lock()
-                        .unwrap()
-                        .insert(job.local.clone(), Instant::now());
+                    let mut failed = self.failed.lock().unwrap();
+                    let n = failed.get(&job.local).map_or(0, |(_, n)| *n) + 1;
+                    failed.insert(job.local.clone(), (Instant::now(), n));
+                    drop(failed);
                     tracing::warn!("[{}] backup of {} failed: {e}", job.camera, job.file);
                     st.last_error = Some(e);
                     st.last_error_at = Some(camera::now());
@@ -784,6 +826,22 @@ impl Finisher {
             }
         }
     }
+}
+
+/// How many days back clips that weren't backed up are still tried.
+const BACKUP_CATCH_UP_DAYS: i64 = 3;
+
+/// Pause before trying a clip again after `failures` failed uploads in a
+/// row: 10 minutes, then 20, 40, and at most 2 hours.
+fn retry_pause(failures: u32) -> Duration {
+    let mins = 10u64 << failures.saturating_sub(1).min(4);
+    Duration::from_secs(mins.min(120) * 60)
+}
+
+/// Longest one clip's upload may take: 15 minutes, plus a minute for every
+/// 12 MB (a slow 200 KB/s line), and never more than an hour.
+fn upload_limit(bytes: u64) -> Duration {
+    Duration::from_secs((15 * 60 + bytes / 200_000).min(3600))
 }
 
 async fn run_rclone(mut cmd: Command, limit: Duration) -> Result<(), String> {
@@ -865,6 +923,17 @@ fn closed_clips(folder: &Path) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn failing_clips_wait_longer_each_time() {
+        assert_eq!(retry_pause(1), Duration::from_secs(600));
+        assert_eq!(retry_pause(2), Duration::from_secs(1200));
+        assert_eq!(retry_pause(3), Duration::from_secs(2400));
+        assert_eq!(retry_pause(9), Duration::from_secs(7200));
+        assert_eq!(upload_limit(0), Duration::from_secs(900));
+        assert_eq!(upload_limit(150_000_000), Duration::from_secs(1650));
+        assert_eq!(upload_limit(5_000_000_000), Duration::from_secs(3600));
+    }
 
     #[tokio::test]
     async fn stuck_rclone_says_why() {
