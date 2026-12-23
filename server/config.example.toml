@@ -34,7 +34,7 @@ hash_chain = true              # record a SHA-256 of each clip so edits or delet
 seekable_clips = true          # rewrite finished clips so phones can jump to any point
 
 [retention]
-keep_days = 7
+keep_days = 7                  # with backup on, days not yet uploaded are kept longer
 min_free_percent = 15
 cleanup_interval_minutes = 30
 

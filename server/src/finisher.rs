@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 pub const HASH_LOG: &str = "hashes.log";
 /// Clips someone deleted on purpose from the app, one JSON line each.
 pub const DELETE_LOG: &str = "deleted.log";
-const BACKUP_DONE: &str = "backup.done";
+pub const BACKUP_DONE: &str = "backup.done";
 
 // ===================== hashing =====================
 
@@ -641,13 +641,22 @@ impl Finisher {
         }
     }
 
-    /// Clips from a few days back that never made it up (the Pi was off,
-    /// or uploads kept failing) are queued again.
+    /// Clips from earlier days that never made it up (the Pi was off, or
+    /// uploads kept failing) are queued again, oldest first, since cleanup
+    /// reaches those first. Today and yesterday are handled as clips finish.
     fn catch_up_backups(&self, cam: &Camera) {
-        let today = Local::now().date_naive();
-        // or uploads kept failing) are tried again too.
-        for back in (2..=BACKUP_CATCH_UP_DAYS).rev() {
-            let day = today - ChronoDuration::days(back);
+        let yesterday = Local::now().date_naive() - ChronoDuration::days(1);
+        let cam_dir = self.cfg.recordings_dir.join(cam.id());
+        let Ok(days) = std::fs::read_dir(&cam_dir) else {
+            return;
+        };
+        let mut days: Vec<NaiveDate> = days
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(crate::library::parse_date))
+            .filter(|d| *d < yesterday)
+            .collect();
+        days.sort();
+        for day in days {
             let folder = date_dir(&self.cfg.recordings_dir, cam.id(), day);
             let Ok(entries) = std::fs::read_dir(&folder) else {
                 continue;
@@ -828,8 +837,42 @@ impl Finisher {
     }
 }
 
-/// How many days back clips that weren't backed up are still tried.
-const BACKUP_CATCH_UP_DAYS: i64 = 3;
+/// How many clips in a camera's day folder backup should copy but hasn't
+/// yet. Zero when backup is off or the camera is no longer in the config, so
+/// cleanup is free to delete the folder.
+pub fn unsaved_clips(cfg: &Config, camera: &str, folder: &Path) -> usize {
+    if !cfg.backup.enabled {
+        return 0;
+    }
+    if !cfg.cameras.iter().any(|c| c.id == camera && c.backup) {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    let done = backed_up_in(folder);
+    let len = ChronoDuration::seconds(cfg.recording.segment_seconds as i64);
+    let mut events: HashMap<NaiveDate, Vec<crate::motion::MotionEvent>> = HashMap::new();
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !done.contains(n) && in_backup_hours(cfg, n))
+        .filter(|n| {
+            let Some(start) = segment_start(n) else {
+                return false;
+            };
+            if !cfg.backup.motion_only {
+                return true;
+            }
+            let end = start + len;
+            events
+                .entry(start.date())
+                .or_insert_with(|| read_events(&cfg.recordings_dir, camera, start.date()))
+                .iter()
+                .any(|ev| ev.start < end && ev.end >= start)
+        })
+        .count()
+}
 
 /// Pause before trying a clip again after `failures` failed uploads in a
 /// row: 10 minutes, then 20, 40, and at most 2 hours.
@@ -923,6 +966,37 @@ fn closed_clips(folder: &Path) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn unsaved_counts_only_clips_backup_wants() {
+        let root = std::env::temp_dir().join(format!("lsc-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("c1").join("2026-12-01");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in [
+            "2026-12-01_21-00-00.mp4",
+            "2026-12-01_21-05-00.mp4",
+            "2026-12-01_12-00-00.mp4",
+        ] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        std::fs::write(dir.join(BACKUP_DONE), "2026-12-01_21-00-00.mp4\n").unwrap();
+        let cfg = |extra: &str| -> Config {
+            toml::from_str(&format!(
+                "recordings_dir = {:?}\n[backup]\nenabled = true\nremote = \"r:x\"\n\
+                 hours = \"18:00-06:00\"\n{extra}\n[[cameras]]\nid = \"c1\"\nurl = \"rtsp://a/\"\n",
+                root.display().to_string()
+            ))
+            .unwrap()
+        };
+        // The noon clip is outside the hours and 21:00 is done, so one waits.
+        assert_eq!(unsaved_clips(&cfg("motion_only = false"), "c1", &dir), 1);
+        // With motion only, a clip without motion isn't waiting.
+        assert_eq!(unsaved_clips(&cfg("motion_only = true"), "c1", &dir), 0);
+        // A camera no longer in the config holds nothing back.
+        assert_eq!(unsaved_clips(&cfg("motion_only = false"), "old", &dir), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn failing_clips_wait_longer_each_time() {

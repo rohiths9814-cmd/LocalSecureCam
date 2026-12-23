@@ -24,7 +24,7 @@ The server is written in Rust (`server/`) and uses `ffmpeg` for all video work. 
 - The same `ffmpeg` also writes a short live HLS stream into `/dev/shm` (RAM), so live view adds no CPU and doesn't wear the SD card.
 - If a camera stops sending video for `stall_timeout_seconds`, ffmpeg is restarted. It is also restarted every `forced_restart_minutes`, and at midnight so each day gets its own folder.
 - With `require_mount` set, nothing is recorded unless that path is a mounted drive, so an unplugged pendrive can't fill the SD card. The camera shows `NO_STORAGE` instead.
-- Cleanup runs every `cleanup_interval_minutes`: day folders older than `keep_days` are deleted, then the oldest days until free space is above `min_free_percent`. Today's folder is never deleted.
+- Cleanup runs every `cleanup_interval_minutes`: day folders older than `keep_days` are deleted, then the oldest days until free space is above `min_free_percent`. Today's folder is never deleted. With backup on, a day that still has clips waiting to upload is kept past `keep_days`; when space runs low, backed-up days go first, and a day that isn't backed up yet goes only when nothing else is left.
 - Motion detection runs a second, light `ffmpeg` per camera that looks at keyframes only and logs scene changes to `events.jsonl` in each day folder.
 - When a clip is finished, the app rewrites it as a normal MP4 (copying the video, no re-encoding) so phones can jump to any point in it. Clips are recorded in fragments so a power cut can't spoil them, but some players, including Android's, can't seek in those. Turn this off with `seekable_clips = false` under `[recording]`.
 - When a clip is finished, the app makes its thumbnail (`<clip>.mp4.jpg`), adds its SHA-256 to the day's `hashes.log`, and queues it for backup if that's on.
@@ -266,7 +266,7 @@ With `delete_after_backup = true`, a clip is removed from the Pi only after rclo
 
 If the Health panel shows `rateLimitExceeded`, Google is limiting rclone's shared app. Make your own free client ID ([rclone's guide](https://rclone.org/drive/#making-your-own-client-id)), then `rclone config`, edit `gdrive`, and enter the client id and secret.
 
-Uploads run one at a time; a failed upload is tried again 10 minutes later, and the last error shows on the Health panel. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.
+Uploads run one at a time. rclone gives up on a connection that goes quiet for 2 minutes, and a clip's upload is stopped after 15 minutes plus a minute per 12 MB (at most an hour). A failed clip is tried again after 10 minutes, then 20, 40 and so on up to 2 hours, so it can't hold up the others, and the last error, with rclone's own reason, shows on the Health panel. Clips from earlier days that never went up are tried again every 10 minutes, oldest first. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.
 
 ## Encrypting the drive
 
