@@ -98,6 +98,16 @@ class HealthView extends StatelessWidget {
           const SizedBox(height: 14),
         ],
         FadeIn(index: 3, child: _AlertsCard(a: a)),
+        if (a['enabled'] == true && a.containsKey('summaryTime')) ...[
+          const SizedBox(height: 10),
+          FadeIn(
+            index: 3,
+            child: _SummaryCard(
+                api: api,
+                time: a['summaryTime'] as String? ?? '',
+                onChanged: onRefresh),
+          ),
+        ],
         const SizedBox(height: 26),
         const SectionTitle('Cameras'),
         for (final (i, c)
@@ -446,6 +456,142 @@ class _CameraHealth extends StatelessWidget {
             Text(note, style: t.bodySmall?.copyWith(color: AppColors.amber)),
           ],
         ],
+      ),
+    );
+  }
+}
+
+/// The morning summary's time, with a sheet to change it or send one now.
+class _SummaryCard extends StatelessWidget {
+  const _SummaryCard(
+      {required this.api, required this.time, required this.onChanged});
+  final Api api;
+
+  /// Like "07:00", or "" when it's off.
+  final String time;
+  final Future<void> Function() onChanged;
+
+  TimeOfDay? get _tod {
+    final p = time.split(':');
+    if (p.length != 2) return null;
+    final h = int.tryParse(p[0]);
+    final m = int.tryParse(p[1]);
+    return h == null || m == null ? null : TimeOfDay(hour: h, minute: m);
+  }
+
+  static String _hhmm(TimeOfDay t) =>
+      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+  Future<void> _set(BuildContext context, String to) async {
+    try {
+      final warning = await api.setSummaryTime(to);
+      if (!context.mounted) return;
+      toast(
+          context,
+          warning != null
+              ? 'Changed until the recorder restarts: $warning'
+              : to.isEmpty
+                  ? 'Morning summary off'
+                  : 'Morning summary at ${MaterialLocalizations.of(context).formatTimeOfDay(_parse(to))}');
+    } catch (e) {
+      if (context.mounted) toast(context, '$e');
+    }
+    await onChanged();
+  }
+
+  static TimeOfDay _parse(String s) => TimeOfDay(
+      hour: int.parse(s.split(':')[0]), minute: int.parse(s.split(':')[1]));
+
+  Future<void> _sendNow(BuildContext context) async {
+    try {
+      final r = await api.sendSummary();
+      if (!context.mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(r.title),
+          content: Text(r.sent
+              ? '${r.body}\n\nSent to your phone too.'
+              : '${r.body}\n\nAlerts are off on the recorder, so it was not sent.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx), child: const Text('OK')),
+          ],
+        ),
+      );
+    } catch (e) {
+      if (context.mounted) toast(context, '$e');
+    }
+  }
+
+  void _sheet(BuildContext context) {
+    final tod = _tod;
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.schedule_rounded),
+                title: Text(tod == null ? 'Turn on' : 'Change the time'),
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  final picked = await showTimePicker(
+                    context: context,
+                    initialTime: tod ?? const TimeOfDay(hour: 7, minute: 0),
+                    helpText: 'Send the morning summary at',
+                  );
+                  if (picked != null && context.mounted) {
+                    await _set(context, _hhmm(picked));
+                  }
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.send_rounded),
+                title: const Text('Send one now'),
+                subtitle: const Text('The last 24 hours'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _sendNow(context);
+                },
+              ),
+              if (tod != null)
+                ListTile(
+                  leading: const Icon(Icons.notifications_off_rounded),
+                  title: const Text('Turn off'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _set(context, '');
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tod = _tod;
+    return SoftCard(
+      padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
+      onTap: () => _sheet(context),
+      child: ListTile(
+        contentPadding: EdgeInsets.zero,
+        leading: IconBubble(
+          icon: Icons.wb_twilight_rounded,
+          color: tod == null ? AppColors.faint : AppColors.amber,
+        ),
+        title: const Text('Morning summary',
+            style: TextStyle(fontWeight: FontWeight.w700)),
+        subtitle: Text(tod == null
+            ? 'Off'
+            : 'Every day at ${MaterialLocalizations.of(context).formatTimeOfDay(tod)}: people seen, cameras, backup'),
+        trailing: const Icon(Icons.chevron_right_rounded),
       ),
     );
   }

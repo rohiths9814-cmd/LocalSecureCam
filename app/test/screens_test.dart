@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:localsecurecam/screens/home.dart';
 import 'package:localsecurecam/screens/live.dart';
 import 'package:localsecurecam/screens/login.dart';
+import 'package:localsecurecam/screens/zones.dart';
 import 'package:localsecurecam/theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -42,6 +43,7 @@ void main() {
     await tester.tap(find.text('System'));
     await settle(tester);
     expect(find.text('Everything is working'), findsOneWidget);
+    expect(find.text('Morning summary'), findsOneWidget);
     await tester.scrollUntilVisible(find.text('Sign out'), 300,
         scrollable: find.byType(Scrollable).last);
     expect(find.text('Sign out'), findsOneWidget);
@@ -66,6 +68,32 @@ void main() {
     await settle(tester);
     expect(find.text('ALL CAMERAS'), findsOneWidget);
     expect(find.text('Backyard'), findsWidgets);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('drawing a watch zone saves it', (tester) async {
+    tester.view.physicalSize = const Size(1080, 2340);
+    tester.view.devicePixelRatio = 2.75;
+    addTearDown(tester.view.reset);
+    final api = FakeApi();
+    await tester.pumpWidget(app(ZonesScreen(
+        api: api,
+        camera: api.cams.first,
+        picture: api.thumbUri('camera1', 'x'))));
+    await settle(tester);
+    expect(find.text('Whole picture is watched'), findsOneWidget);
+    final pic = tester.getRect(find.byKey(const Key('zone-picture')));
+    await tester.dragFrom(
+        pic.topLeft + Offset(pic.width * 0.1, pic.height * 0.5),
+        Offset(pic.width * 0.5, pic.height * 0.4));
+    await settle(tester);
+    expect(find.text('Zone 1'), findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await settle(tester);
+    final z = api.savedZones['camera1']!.single;
+    expect(z.x, closeTo(0.1, 0.03));
+    expect(z.y, closeTo(0.5, 0.03));
+    expect(z.w, closeTo(0.5, 0.05));
     await tester.pumpWidget(const SizedBox());
   });
 

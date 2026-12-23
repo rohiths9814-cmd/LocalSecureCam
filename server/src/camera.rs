@@ -49,6 +49,13 @@ pub struct Camera {
     audio: AtomicBool,
     /// Asks the recorder to restart ffmpeg so a changed setting takes effect.
     restart: tokio::sync::Notify,
+    /// The address the camera was last found at, when it differs from the
+    /// one in config.toml (see finder.rs).
+    host: Mutex<Option<String>>,
+    /// Watch zones for person detection (empty: the whole picture).
+    zones: Mutex<Vec<crate::zones::Zone>>,
+    /// Set while the picture looks covered or turned away.
+    tamper: Mutex<Option<String>>,
 }
 
 impl Camera {
@@ -58,6 +65,9 @@ impl Camera {
             cfg,
             audio: AtomicBool::new(audio),
             restart: tokio::sync::Notify::new(),
+            host: Mutex::new(None),
+            zones: Mutex::new(Vec::new()),
+            tamper: Mutex::new(None),
             status: Mutex::new(Status::Stopped),
             live_ready: Mutex::new(false),
             wanted,
@@ -131,6 +141,36 @@ impl Camera {
     }
     pub fn audio(&self) -> bool {
         self.audio.load(Ordering::SeqCst)
+    }
+    pub fn tamper(&self) -> Option<String> {
+        self.tamper.lock().unwrap().clone()
+    }
+    pub fn set_tamper(&self, problem: Option<String>) {
+        *self.tamper.lock().unwrap() = problem;
+    }
+    pub fn zones(&self) -> Vec<crate::zones::Zone> {
+        self.zones.lock().unwrap().clone()
+    }
+    pub fn set_zones(&self, zones: Vec<crate::zones::Zone>) {
+        *self.zones.lock().unwrap() = zones;
+    }
+    /// The address the camera moved to, if it isn't the one in config.toml.
+    pub fn host(&self) -> Option<String> {
+        self.host.lock().unwrap().clone()
+    }
+    /// Points recording, motion and pictures at another address. ffmpeg
+    /// picks it up on its next reconnect.
+    pub fn set_host(&self, host: Option<String>) {
+        *self.host.lock().unwrap() = host;
+    }
+    /// The camera's settings with its stream addresses following [`Camera::host`].
+    pub fn current_cfg(&self) -> CameraConfig {
+        let mut c = self.cfg.clone();
+        if let Some(h) = self.host() {
+            c.url = crate::finder::with_host(&c.url, &h);
+            c.motion_url = c.motion_url.map(|u| crate::finder::with_host(&u, &h));
+        }
+        c
     }
     /// Turns sound recording on or off. A running recording restarts with
     /// the new setting (the current clip is closed cleanly first).
@@ -515,19 +555,26 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
         let live = prepare_live_dir(&cfg, &id);
 
         cam.set_status(Status::Starting);
-        let mut child =
-            match record_command(&cfg, &cam.cfg, cam.audio(), &out_dir, live.as_deref()).spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::error!("[{id}] can't start ffmpeg ({}): {e}", cfg.ffmpeg.display());
-                    cam.set_status(Status::Reconnecting);
-                    sleep_unless_stopped(reconnect, &mut rx).await;
-                    continue;
-                }
-            };
+        let mut child = match record_command(
+            &cfg,
+            &cam.current_cfg(),
+            cam.audio(),
+            &out_dir,
+            live.as_deref(),
+        )
+        .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("[{id}] can't start ffmpeg ({}): {e}", cfg.ffmpeg.display());
+                cam.set_status(Status::Reconnecting);
+                sleep_unless_stopped(reconnect, &mut rx).await;
+                continue;
+            }
+        };
         tracing::info!(
             "[{id}] recording {} to {}",
-            redact(&cam.cfg.url),
+            redact(&cam.current_cfg().url),
             out_dir.display()
         );
 
@@ -613,6 +660,8 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
 struct SavedCameras {
     #[serde(default)]
     audio: std::collections::BTreeMap<String, bool>,
+    #[serde(default)]
+    zones: std::collections::BTreeMap<String, Vec<crate::zones::Zone>>,
 }
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -637,12 +686,34 @@ pub fn initial_audio(cfg: &Config, cam: &CameraConfig) -> bool {
         .unwrap_or(cam.audio)
 }
 
+/// Watch zones each camera starts with, as last saved from the app.
+pub fn initial_zones(cfg: &Config, cam: &str) -> Vec<crate::zones::Zone> {
+    load_saved(cfg).zones.remove(cam).unwrap_or_default()
+}
+
 /// Saves a camera's sound setting. The change applies even if this fails;
 /// it just won't survive a restart.
 pub fn save_audio(cfg: &Config, cam: &str, on: bool) -> std::io::Result<()> {
+    update_saved(cfg, |s| {
+        s.audio.insert(cam.to_string(), on);
+    })
+}
+
+/// Saves a camera's watch zones, like [`save_audio`].
+pub fn save_zones(cfg: &Config, cam: &str, zones: &[crate::zones::Zone]) -> std::io::Result<()> {
+    update_saved(cfg, |s| {
+        if zones.is_empty() {
+            s.zones.remove(cam);
+        } else {
+            s.zones.insert(cam.to_string(), zones.to_vec());
+        }
+    })
+}
+
+fn update_saved(cfg: &Config, change: impl FnOnce(&mut SavedCameras)) -> std::io::Result<()> {
     let _guard = SAVE_LOCK.lock().unwrap();
     let mut saved = load_saved(cfg);
-    saved.audio.insert(cam.to_string(), on);
+    change(&mut saved);
     let dir = cfg.state_dir();
     std::fs::create_dir_all(&dir)?;
     let tmp = dir.join("cameras.json.tmp");
@@ -707,7 +778,7 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>)
         if !wait_until_wanted(&mut rx).await {
             return;
         }
-        let mut child = match motion_command(&cfg, &cam.cfg).spawn() {
+        let mut child = match motion_command(&cfg, &cam.current_cfg()).spawn() {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("[{id}] can't start motion detector: {e}");

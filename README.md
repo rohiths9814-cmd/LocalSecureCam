@@ -24,7 +24,7 @@ The server is written in Rust (`server/`) and uses `ffmpeg` for all video work. 
 - The same `ffmpeg` also writes a short live HLS stream into `/dev/shm` (RAM), so live view adds no CPU and doesn't wear the SD card.
 - If a camera stops sending video for `stall_timeout_seconds`, ffmpeg is restarted. It is also restarted every `forced_restart_minutes`, and at midnight so each day gets its own folder.
 - With `require_mount` set, nothing is recorded unless that path is a mounted drive, so an unplugged pendrive can't fill the SD card. The camera shows `NO_STORAGE` instead.
-- Cleanup runs every `cleanup_interval_minutes`: day folders older than `keep_days` are deleted, then the oldest days until free space is above `min_free_percent`. Today's folder is never deleted.
+- Cleanup runs every `cleanup_interval_minutes`: day folders older than `keep_days` are deleted, then the oldest days until free space is above `min_free_percent`. Today's folder is never deleted. With backup on, a day that still has clips waiting to upload is kept past `keep_days`; when space runs low, backed-up days go first, and a day that isn't backed up yet goes only when nothing else is left.
 - Motion detection runs a second, light `ffmpeg` per camera that looks at keyframes only and logs scene changes to `events.jsonl` in each day folder.
 - When a clip is finished, the app rewrites it as a normal MP4 (copying the video, no re-encoding) so phones can jump to any point in it. Clips are recorded in fragments so a power cut can't spoil them, but some players, including Android's, can't seek in those. Turn this off with `seekable_clips = false` under `[recording]`.
 - When a clip is finished, the app makes its thumbnail (`<clip>.mp4.jpg`), adds its SHA-256 to the day's `hashes.log`, and queues it for backup if that's on.
@@ -174,6 +174,47 @@ With `[detection] enabled = true`, each time motion starts (and every `every_sec
 - Too many false alarms: raise `min_score` (say 0.6). Missing people far from the camera: lower it (say 0.4).
 - Camera mounted on its side or upside down (people lie sideways in the picture): the model misses most of them. Set `person_rotate` on that camera to 90, 180 or 270 (degrees clockwise) so people stand upright. Try each with `localsecurecam find-people photo.jpg --rotate 270` to see which finds you. The saved picture and the alert are turned the same way.
 
+### Watch zones
+
+A camera that sees a road or a neighbour's yard sends alerts for every passer-by. In the app, tap a camera, then **Watch zones**, and drag on the picture to mark the part to watch, such as your gate and driveway. Up to 8 zones per camera.
+
+- A person counts only when their feet (the bottom middle of their box) are inside a zone, so include the ground where people walk.
+- With no zones, the whole picture counts, as before.
+- Zones only decide person alerts and sightings. Recording, motion and backups are not affected.
+- People seen outside every zone show in the log as `nobody seen (1 outside the watch zones)`.
+- Zones are saved in `cameras.json` in the state folder and survive restarts. `POST /api/cameras/{id}/zones` with `{"zones":[{"x":0.1,"y":0.5,"w":0.5,"h":0.4}]}` (fractions of the picture) sets them; an empty list clears them.
+
+### Tamper alerts
+
+Once a minute the Pi shrinks each recording camera's picture to a tiny grey grid and compares it with the views that are normal for that camera. If the picture goes almost blank, or shows something different from usual, for 3 checks in a row, you get an urgent alert with the picture:
+
+- **Camera covered or dark:** someone covered the lens, or its night vision stopped.
+- **Camera view changed:** it was turned or knocked.
+
+A quiet alert follows when the view is back to normal. If a changed view stays for an hour, it's kept as a new normal view and you're told once, so a camera you moved on purpose stops alerting. A blank picture is never kept as normal.
+
+- For the first day (`learn_hours`, 24 by default) it only learns, so it sees both daylight and night vision. Nothing alerts during that time. The log says `learning what the camera normally sees`.
+- Brightness changes, people and animals passing don't count, since pictures are compared by their pattern and one odd picture isn't enough.
+- While a camera looks tampered with, the app and dashboard show it as a problem.
+- Learned views are kept in `tamper.json` in the state folder. Delete that file and restart to learn again, for example after re-aiming every camera.
+- Turn it off with `[tamper] enabled = false`.
+
+### Morning summary
+
+With alerts on, the Pi sends one quiet alert each morning (07:00 by default) about the last 24 hours:
+
+```
+Morning summary: a person was seen
+Seen: Front gate 02:40.
+Both cameras are recording.
+Backup: 38 clips saved to the cloud.
+Drive 64% free.
+```
+
+- The title says **all quiet**, **a person was seen**, or **needs a look** when a camera isn't recording, the drive is missing or nearly full, or backups are stuck.
+- Change the time or turn it off in the app (**System > Morning summary**), which also has **Send one now**. Or set `summary_time` under `[alerts]` (`""` turns it off); the app's choice wins and is kept in `summary.json` in the state folder.
+- It comes even while you're home or alerts are paused, since it's quiet and only once a day. If the Pi was off at that time, it is sent when the Pi comes back, up to two hours late.
+
 ### Pause alerts while you're home
 
 List your phones under `[home]` and motion and person alerts stop while any of them is on the home Wi-Fi. Recording carries on, and camera and drive alerts still come. Person checks stop too, which saves the Pi's CPU.
@@ -206,6 +247,15 @@ A phone that signs out stops getting alerts. A build without `google-services.js
 The dashboard's **Health** panel shows, for each camera: its state, when it last wrote video, today's clip count and size, how many times ffmpeg had to be restarted, and the last error. It also shows drive space and alert status.
 
 `GET /health` (no login) answers **200** when everything is fine and **503** when a camera can't record, has stopped writing video, or the drive is missing or nearly full. Point Uptime Kuma or a similar monitor at it. `GET /api/health` (login required) gives the full details.
+
+### When a camera's address changes
+
+Home routers hand out addresses that can change, for example after a power cut, and a camera at a new address stops recording. The Pi follows it:
+
+- While a camera records, the Pi notes its hardware (MAC) address and saves it in `camera_addresses.json` in the state folder.
+- If the camera can't be reached for a minute, the Pi looks for that hardware address on the network: first in its neighbour table, then by sending one tiny packet to every address in the camera's /24 network. It searches at most every 5 minutes per camera.
+- When it finds the camera at a new address, recording, motion detection, live view and pictures switch to it, a **Camera found** alert says where it went, and the Health page shows the new address. It keeps using it after a restart. config.toml isn't changed; if you edit the camera's address there, yours wins.
+- This works for cameras given by IP address on the same network as the Pi. A fixed address for each camera in the router (DHCP reservation) is still the best fix.
 
 ## Export and tamper evidence
 
@@ -266,7 +316,7 @@ With `delete_after_backup = true`, a clip is removed from the Pi only after rclo
 
 If the Health panel shows `rateLimitExceeded`, Google is limiting rclone's shared app. Make your own free client ID ([rclone's guide](https://rclone.org/drive/#making-your-own-client-id)), then `rclone config`, edit `gdrive`, and enter the client id and secret.
 
-Uploads run one at a time; a failed upload is tried again 10 minutes later, and the last error shows on the Health panel. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.
+Uploads run one at a time. rclone gives up on a connection that goes quiet for 2 minutes, and a clip's upload is stopped after 15 minutes plus a minute per 12 MB (at most an hour). A failed clip is tried again after 10 minutes, then 20, 40 and so on up to 2 hours, so it can't hold up the others, and the last error, with rclone's own reason, shows on the Health panel. Clips from earlier days that never went up are tried again every 10 minutes, oldest first. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.
 
 ## Encrypting the drive
 

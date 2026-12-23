@@ -56,7 +56,7 @@ pub struct SnapshotFrom {
 impl SnapshotFrom {
     pub fn camera(cfg: &Config, cam: &Camera, delay: Duration) -> SnapshotFrom {
         SnapshotFrom {
-            url: cam.cfg.url.clone(),
+            url: cam.current_cfg().url,
             live_dir: (cfg.live.enabled && cam.live_ready()).then(|| cfg.live.dir.join(cam.id())),
             delay,
         }
@@ -91,6 +91,8 @@ pub struct Alerts {
     presence: Option<Arc<crate::presence::Presence>>,
     /// Phones that turned on app alerts.
     pub phones: Phones,
+    /// When the morning summary goes out.
+    pub summary: crate::summary::Summary,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -167,6 +169,7 @@ impl Alerts {
             fcm,
             presence: crate::presence::Presence::new(&cfg.home),
             phones: Phones::load(cfg.state_dir().join("push_tokens.json")),
+            summary: crate::summary::Summary::new(&cfg),
             tx,
             client,
             last_motion: Mutex::new(HashMap::new()),
@@ -357,6 +360,7 @@ impl Alerts {
         let root = self.cfg.recordings_dir.clone();
         let id = cam.id().to_string();
         let turn = cam.cfg.person_rotate;
+        let zones = cam.zones();
         let found = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
             // The saved picture and the alert show it turned too, so people stand upright.
@@ -365,8 +369,19 @@ impl Alerts {
             let mut people = det.people(&jpeg, (min * 0.4).max(0.1))?;
             let closest = people.iter().map(|p| p.score).fold(0.0, f32::max);
             people.retain(|p| p.score >= min);
+            let mut outside = 0;
+            if !zones.is_empty() && !people.is_empty() {
+                let (w, h) = image::ImageReader::new(std::io::Cursor::new(&jpeg))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|r| r.into_dimensions().ok())
+                    .unwrap_or((0, 0));
+                let before = people.len();
+                people.retain(|p| crate::zones::counts(&zones, p, w, h, turn));
+                outside = before - people.len();
+            }
             if people.is_empty() {
-                return Ok::<_, String>(Err((closest, started.elapsed())));
+                return Ok::<_, String>(Err((closest, outside, started.elapsed())));
             }
             let marked = crate::detect::mark_people(&jpeg, &people).unwrap_or(jpeg);
             let best = people.iter().map(|p| p.score).fold(0.0, f32::max);
@@ -378,8 +393,10 @@ impl Alerts {
         .map_err(|e| e.to_string())??;
         let (s, marked) = match found {
             Ok(found) => found,
-            Err((closest, took)) => {
-                let guess = if closest > 0.0 {
+            Err((closest, outside, took)) => {
+                let guess = if outside > 0 {
+                    format!("{outside} outside the watch zones")
+                } else if closest > 0.0 {
                     format!(
                         "closest guess {:.0}%, needs {:.0}%",
                         closest * 100.0,

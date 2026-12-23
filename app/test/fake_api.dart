@@ -135,6 +135,14 @@ class FakeApi implements Api {
   @override
   Future<List<Camera>> cameras() async => cams;
 
+  /// Zones the app last saved, by camera.
+  final Map<String, List<Zone>> savedZones = {};
+  @override
+  Future<String?> setZones(String id, List<Zone> zones) async {
+    savedZones[id] = zones;
+    return null;
+  }
+
   @override
   Future<Map<String, dynamic>> health() async => {
         'ok': true,
@@ -174,6 +182,7 @@ class FakeApi implements Api {
           'onMotion': true,
           'armed': true,
           'home': false,
+          'summaryTime': '07:00',
           'lastSent': _at(16, 42),
         },
         'backup': {

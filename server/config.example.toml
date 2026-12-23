@@ -34,7 +34,7 @@ hash_chain = true              # record a SHA-256 of each clip so edits or delet
 seekable_clips = true          # rewrite finished clips so phones can jump to any point
 
 [retention]
-keep_days = 7
+keep_days = 7                  # with backup on, days not yet uploaded are kept longer
 min_free_percent = 15
 cleanup_interval_minutes = 30
 
@@ -71,6 +71,7 @@ motion_cooldown_minutes = 10 # at most one motion alert per camera in this time
 offline_after_minutes = 2
 low_disk_percent = 10
 snapshot = true              # attach a picture
+summary_time = "07:00"       # a quiet summary of the last 24 hours each morning; "" = off
 
 # [alerts.telegram]
 # bot_token = "${TELEGRAM_BOT_TOKEN}"
@@ -103,6 +104,15 @@ hours = ""                # e.g. "18:00-06:00" for night only; empty = any time
 phones = []               # e.g. ["192.168.31.50"]; empty = off
 away_after_minutes = 10   # alerts come back once no phone is seen for this long
 check_every_seconds = 30  # how often the Pi looks for the phones
+
+# Tamper alerts: an urgent alert when a camera is covered, goes dark, or is
+# turned to look elsewhere. For the first learn_hours it only learns each
+# camera's normal views (day and night), so give it a full day and night.
+[tamper]
+enabled = true
+check_every_seconds = 60  # one small picture per camera per check
+learn_hours = 24
+after_checks = 3          # odd pictures in a row before an alert
 
 [export]
 max_minutes = 120   # longest range you can export as one file

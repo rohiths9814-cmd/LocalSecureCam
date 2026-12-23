@@ -12,6 +12,7 @@ import 'health.dart';
 import 'live.dart';
 import 'login.dart';
 import 'recordings.dart';
+import 'zones.dart';
 
 /// The app after sign-in: four tabs, kept alive so switching is instant.
 class HomeScreen extends StatefulWidget {
@@ -242,8 +243,26 @@ class _HomeScreenState extends State<HomeScreen> {
           Navigator.pop(ctx);
           _setRecording(c, v);
         },
+        onZones: () {
+          Navigator.pop(ctx);
+          _openZones(c);
+        },
       ),
     );
+  }
+
+  Future<void> _openZones(Camera c) async {
+    final clip = _latest[c.id];
+    final saved = await Navigator.of(context).push<bool>(MaterialPageRoute(
+      builder: (_) => ZonesScreen(
+        api: widget.api,
+        camera: c,
+        picture: clip != null && clip.thumbnail
+            ? widget.api.thumbUri(c.id, clip.file)
+            : null,
+      ),
+    ));
+    if (saved == true) _refresh();
   }
 
   @override
@@ -1023,12 +1042,14 @@ class _CameraSheet extends StatelessWidget {
     required this.onClips,
     required this.onAudio,
     required this.onRecording,
+    required this.onZones,
   });
   final Camera camera;
   final VoidCallback onLive;
   final VoidCallback onClips;
   final ValueChanged<bool> onAudio;
   final ValueChanged<bool> onRecording;
+  final VoidCallback onZones;
 
   @override
   Widget build(BuildContext context) {
@@ -1092,6 +1113,18 @@ class _CameraSheet extends StatelessWidget {
               value: c.audio,
               activeTrackColor: AppColors.green,
               onChanged: onAudio,
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const IconBubble(
+                  icon: Icons.crop_free_rounded, color: AppColors.violet),
+              title: const Text('Watch zones',
+                  style: TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: Text(c.zones.isEmpty
+                  ? 'People anywhere in the picture'
+                  : 'People inside ${c.zones.length == 1 ? '1 zone' : '${c.zones.length} zones'}'),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: onZones,
             ),
           ],
         ),

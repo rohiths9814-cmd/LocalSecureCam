@@ -26,7 +26,10 @@ class Camera {
         live = j['live'] as bool,
         lastMotion = j['lastMotion'] as String?,
         schedule = j['schedule'] as String?,
-        audio = (j['audio'] as bool?) ?? false;
+        audio = (j['audio'] as bool?) ?? false,
+        zones = ((j['zones'] as List?) ?? const [])
+            .map((z) => Zone.fromJson(z as Map<String, dynamic>))
+            .toList();
   final String id;
   final String name;
   final String status;
@@ -35,6 +38,24 @@ class Camera {
   final String? lastMotion;
   final String? schedule;
   final bool audio;
+
+  /// Where on the picture a person counts. Empty means the whole picture.
+  final List<Zone> zones;
+}
+
+/// A watch zone, as fractions (0 to 1) of the camera's picture.
+class Zone {
+  const Zone(this.x, this.y, this.w, this.h);
+  Zone.fromJson(Map<String, dynamic> j)
+      : x = (j['x'] as num).toDouble(),
+        y = (j['y'] as num).toDouble(),
+        w = (j['w'] as num).toDouble(),
+        h = (j['h'] as num).toDouble();
+  final double x;
+  final double y;
+  final double w;
+  final double h;
+  Map<String, dynamic> toJson() => {'x': x, 'y': y, 'w': w, 'h': h};
 }
 
 class Clip {
@@ -337,6 +358,34 @@ class Api {
     final r =
         await _post('${_cam(id)}/audio', {'on': on}) as Map<String, dynamic>;
     return r['warning'] as String?;
+  }
+
+  /// Sets a camera's watch zones. Returns a warning if the server couldn't
+  /// save them.
+  Future<String?> setZones(String id, List<Zone> zones) async {
+    final r = await _post('${_cam(id)}/zones', {
+      'zones': zones.map((z) => z.toJson()).toList()
+    }) as Map<String, dynamic>;
+    return r['warning'] as String?;
+  }
+
+  /// Sets when the morning summary goes out ("07:00"), or "" to turn it
+  /// off. Returns a warning if the server couldn't save the choice.
+  Future<String?> setSummaryTime(String time) async {
+    final r = await _post('/api/alerts/summary', {'time': time})
+        as Map<String, dynamic>;
+    return r['warning'] as String?;
+  }
+
+  /// Sends the summary of the last 24 hours now. Returns its title, text,
+  /// and whether it went out as an alert.
+  Future<({String title, String body, bool sent})> sendSummary() async {
+    final r = await _post('/api/alerts/summary/send') as Map<String, dynamic>;
+    return (
+      title: r['title'] as String,
+      body: r['body'] as String,
+      sent: r['sent'] == true,
+    );
   }
 
   /// Returns a warning if the server couldn't save the choice.

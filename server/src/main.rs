@@ -12,6 +12,7 @@ mod config;
 mod detect;
 mod export;
 mod fcm;
+mod finder;
 mod finisher;
 mod health;
 mod library;
@@ -19,7 +20,10 @@ mod motion;
 mod presence;
 mod sightings;
 mod storage;
+mod summary;
+mod tamper;
 mod web;
+mod zones;
 
 use camera::Camera;
 use config::Config;
@@ -274,7 +278,27 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
             if a.on_camera_offline { "yes" } else { "no" },
             if a.on_storage { "yes" } else { "no" },
         );
+        println!(
+            "             morning summary: {}",
+            if a.summary_time.trim().is_empty() {
+                "off".to_string()
+            } else {
+                format!("{} (the app can change it)", a.summary_time.trim())
+            }
+        );
     }
+    let t = &cfg.tamper;
+    println!(
+        "Tamper:      {}",
+        if t.enabled {
+            format!(
+                "on (learns each camera's views for {} h, then alerts after {} odd checks {} s apart)",
+                t.learn_hours, t.after_checks, t.check_every_seconds
+            )
+        } else {
+            "off".to_string()
+        }
+    );
     let d = &cfg.detection;
     if d.enabled {
         let model_ok = d.model.is_file();
@@ -379,7 +403,11 @@ async fn run(cfg: Arc<Config>) {
         cameras: cfg
             .cameras
             .iter()
-            .map(|c| Camera::new(c.clone(), camera::initial_audio(&cfg, c)))
+            .map(|c| {
+                let cam = Camera::new(c.clone(), camera::initial_audio(&cfg, c));
+                cam.set_zones(camera::initial_zones(&cfg, &c.id));
+                cam
+            })
             .collect(),
         auth: auth::Auth::with_store(cfg.auth.clone(), cfg.state_dir().join("sessions.json")),
         cfg: cfg.clone(),
@@ -387,7 +415,13 @@ async fn run(cfg: Arc<Config>) {
         started: std::time::Instant::now(),
     });
 
+    let finder = finder::Finder::new(&cfg);
+    finder.apply_saved(&app.cameras);
+
     let mut workers = Vec::new();
+    workers.push(tokio::spawn(
+        finder.run(app.cameras.clone(), alerts.clone()),
+    ));
     for cam in &app.cameras {
         workers.push(tokio::spawn(camera::run_recorder(cfg.clone(), cam.clone())));
         workers.push(tokio::spawn(camera::run_motion(
@@ -414,6 +448,21 @@ async fn run(cfg: Arc<Config>) {
     if cfg.alerts.enabled {
         tracing::info!("alerts on, via {}", alerts.services().join(" and "));
         workers.push(tokio::spawn(alerts.clone().watch(app.cameras.clone())));
+        let t = alerts.summary.time();
+        if !t.is_empty() {
+            tracing::info!("morning summary at {t}");
+        }
+        workers.push(tokio::spawn(summary::run(app.clone())));
+    }
+    if cfg.tamper.enabled {
+        let tamper = tamper::Tamper::new(&cfg);
+        for cam in &app.cameras {
+            workers.push(tokio::spawn(tamper.clone().run(
+                cfg.clone(),
+                cam.clone(),
+                alerts.clone(),
+            )));
+        }
     }
 
     // Save motion events once they go quiet.

@@ -42,6 +42,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/cameras/{id}/start", post(start_camera))
         .route("/api/cameras/{id}/stop", post(stop_camera))
         .route("/api/cameras/{id}/audio", post(set_audio))
+        .route("/api/cameras/{id}/zones", post(set_zones))
         .route("/api/cameras/{id}/dates", get(dates))
         .route("/api/cameras/{id}/recordings", get(recordings))
         .route(
@@ -67,6 +68,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/alerts/test", post(test_alert))
         .route("/api/alerts/arm", post(arm))
         .route("/api/alerts/disarm", post(disarm))
+        .route("/api/alerts/summary", post(set_summary_time))
+        .route("/api/alerts/summary/send", post(send_summary))
         .route("/logout", post(logout))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_login));
 
@@ -402,6 +405,49 @@ async fn set_armed(app: &App, armed: bool) -> Json<serde_json::Value> {
     Json(json!({ "armed": app.alerts.armed(), "warning": warning }))
 }
 
+#[derive(Deserialize)]
+struct SummaryBody {
+    /// "07:00", or "" to turn it off.
+    time: String,
+}
+
+/// Sets when the morning summary goes out, or turns it off.
+async fn set_summary_time(
+    State(app): State<Shared>,
+    Json(body): Json<SummaryBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let warning = app
+        .alerts
+        .summary
+        .set_time(&body.time)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "the time should look like 07:00"))?;
+    Ok(Json(
+        json!({ "time": app.alerts.summary.time(), "warning": warning }),
+    ))
+}
+
+/// Sends the summary of the last 24 hours now, and returns its text.
+async fn send_summary(State(app): State<Shared>) -> Result<Json<serde_json::Value>, ApiError> {
+    if !app.alerts.summary.may_send_now() {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "one summary every 30 seconds",
+        ));
+    }
+    let (title, body) = crate::summary::build(
+        app.cfg.clone(),
+        app.cameras.clone(),
+        app.finisher.backup_status(),
+    )
+    .await;
+    let sent = app.cfg.alerts.enabled && !app.alerts.services().is_empty();
+    if sent {
+        app.alerts
+            .send(crate::summary::alert(title.clone(), body.clone()));
+    }
+    Ok(Json(json!({ "title": title, "body": body, "sent": sent })))
+}
+
 async fn arm(State(app): State<Shared>) -> Json<serde_json::Value> {
     set_armed(&app, true).await
 }
@@ -424,6 +470,8 @@ struct CameraInfo {
     last_motion: Option<NaiveDateTime>,
     schedule: Option<String>,
     audio: bool,
+    /// Watch zones for person detection (empty: the whole picture).
+    zones: Vec<crate::zones::Zone>,
 }
 
 fn camera_info(app: &App, c: &Camera) -> CameraInfo {
@@ -437,6 +485,7 @@ fn camera_info(app: &App, c: &Camera) -> CameraInfo {
         last_motion: c.last_motion(),
         schedule: c.cfg.record_hours.clone(),
         audio: c.audio(),
+        zones: c.zones(),
     }
 }
 
@@ -464,6 +513,39 @@ async fn set_audio(
             )
         });
     Ok(Json(json!({ "audio": c.audio(), "warning": warning })))
+}
+
+#[derive(Deserialize)]
+struct ZonesBody {
+    zones: Vec<crate::zones::Zone>,
+}
+
+/// Sets where on a camera's picture a person counts. Takes effect at the
+/// next person check and is remembered across restarts.
+async fn set_zones(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<ZonesBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let c = camera(&app, &id)?;
+    crate::zones::check(&body.zones).map_err(|_| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "zones must lie inside the picture, at most 8 per camera",
+        )
+    })?;
+    c.set_zones(body.zones.clone());
+    tracing::info!("[{id}] watch zones: {}", body.zones.len());
+    let warning = crate::camera::save_zones(&app.cfg, &id, &body.zones)
+        .err()
+        .map(|e| {
+            tracing::warn!("[{id}] couldn't save the watch zones: {e}");
+            format!(
+                "couldn't save the zones in {}, so they last until the app restarts",
+                app.cfg.state_dir().display()
+            )
+        });
+    Ok(Json(json!({ "zones": c.zones(), "warning": warning })))
 }
 
 async fn list_cameras(State(app): State<Shared>) -> Json<Vec<CameraInfo>> {
