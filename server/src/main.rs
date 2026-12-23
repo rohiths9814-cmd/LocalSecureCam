@@ -21,6 +21,7 @@ mod presence;
 mod sightings;
 mod storage;
 mod web;
+mod zones;
 
 use camera::Camera;
 use config::Config;
@@ -380,7 +381,11 @@ async fn run(cfg: Arc<Config>) {
         cameras: cfg
             .cameras
             .iter()
-            .map(|c| Camera::new(c.clone(), camera::initial_audio(&cfg, c)))
+            .map(|c| {
+                let cam = Camera::new(c.clone(), camera::initial_audio(&cfg, c));
+                cam.set_zones(camera::initial_zones(&cfg, &c.id));
+                cam
+            })
             .collect(),
         auth: auth::Auth::with_store(cfg.auth.clone(), cfg.state_dir().join("sessions.json")),
         cfg: cfg.clone(),

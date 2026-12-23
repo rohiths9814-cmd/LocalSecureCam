@@ -174,6 +174,16 @@ With `[detection] enabled = true`, each time motion starts (and every `every_sec
 - Too many false alarms: raise `min_score` (say 0.6). Missing people far from the camera: lower it (say 0.4).
 - Camera mounted on its side or upside down (people lie sideways in the picture): the model misses most of them. Set `person_rotate` on that camera to 90, 180 or 270 (degrees clockwise) so people stand upright. Try each with `localsecurecam find-people photo.jpg --rotate 270` to see which finds you. The saved picture and the alert are turned the same way.
 
+### Watch zones
+
+A camera that sees a road or a neighbour's yard sends alerts for every passer-by. In the app, tap a camera, then **Watch zones**, and drag on the picture to mark the part to watch, such as your gate and driveway. Up to 8 zones per camera.
+
+- A person counts only when their feet (the bottom middle of their box) are inside a zone, so include the ground where people walk.
+- With no zones, the whole picture counts, as before.
+- Zones only decide person alerts and sightings. Recording, motion and backups are not affected.
+- People seen outside every zone show in the log as `nobody seen (1 outside the watch zones)`.
+- Zones are saved in `cameras.json` in the state folder and survive restarts. `POST /api/cameras/{id}/zones` with `{"zones":[{"x":0.1,"y":0.5,"w":0.5,"h":0.4}]}` (fractions of the picture) sets them; an empty list clears them.
+
 ### Pause alerts while you're home
 
 List your phones under `[home]` and motion and person alerts stop while any of them is on the home Wi-Fi. Recording carries on, and camera and drive alerts still come. Person checks stop too, which saves the Pi's CPU.

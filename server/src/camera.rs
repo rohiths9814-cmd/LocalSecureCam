@@ -52,6 +52,8 @@ pub struct Camera {
     /// The address the camera was last found at, when it differs from the
     /// one in config.toml (see finder.rs).
     host: Mutex<Option<String>>,
+    /// Watch zones for person detection (empty: the whole picture).
+    zones: Mutex<Vec<crate::zones::Zone>>,
 }
 
 impl Camera {
@@ -62,6 +64,7 @@ impl Camera {
             audio: AtomicBool::new(audio),
             restart: tokio::sync::Notify::new(),
             host: Mutex::new(None),
+            zones: Mutex::new(Vec::new()),
             status: Mutex::new(Status::Stopped),
             live_ready: Mutex::new(false),
             wanted,
@@ -135,6 +138,12 @@ impl Camera {
     }
     pub fn audio(&self) -> bool {
         self.audio.load(Ordering::SeqCst)
+    }
+    pub fn zones(&self) -> Vec<crate::zones::Zone> {
+        self.zones.lock().unwrap().clone()
+    }
+    pub fn set_zones(&self, zones: Vec<crate::zones::Zone>) {
+        *self.zones.lock().unwrap() = zones;
     }
     /// The address the camera moved to, if it isn't the one in config.toml.
     pub fn host(&self) -> Option<String> {
@@ -642,6 +651,8 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
 struct SavedCameras {
     #[serde(default)]
     audio: std::collections::BTreeMap<String, bool>,
+    #[serde(default)]
+    zones: std::collections::BTreeMap<String, Vec<crate::zones::Zone>>,
 }
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -666,12 +677,34 @@ pub fn initial_audio(cfg: &Config, cam: &CameraConfig) -> bool {
         .unwrap_or(cam.audio)
 }
 
+/// Watch zones each camera starts with, as last saved from the app.
+pub fn initial_zones(cfg: &Config, cam: &str) -> Vec<crate::zones::Zone> {
+    load_saved(cfg).zones.remove(cam).unwrap_or_default()
+}
+
 /// Saves a camera's sound setting. The change applies even if this fails;
 /// it just won't survive a restart.
 pub fn save_audio(cfg: &Config, cam: &str, on: bool) -> std::io::Result<()> {
+    update_saved(cfg, |s| {
+        s.audio.insert(cam.to_string(), on);
+    })
+}
+
+/// Saves a camera's watch zones, like [`save_audio`].
+pub fn save_zones(cfg: &Config, cam: &str, zones: &[crate::zones::Zone]) -> std::io::Result<()> {
+    update_saved(cfg, |s| {
+        if zones.is_empty() {
+            s.zones.remove(cam);
+        } else {
+            s.zones.insert(cam.to_string(), zones.to_vec());
+        }
+    })
+}
+
+fn update_saved(cfg: &Config, change: impl FnOnce(&mut SavedCameras)) -> std::io::Result<()> {
     let _guard = SAVE_LOCK.lock().unwrap();
     let mut saved = load_saved(cfg);
-    saved.audio.insert(cam.to_string(), on);
+    change(&mut saved);
     let dir = cfg.state_dir();
     std::fs::create_dir_all(&dir)?;
     let tmp = dir.join("cameras.json.tmp");
