@@ -787,29 +787,56 @@ impl Finisher {
 }
 
 async fn run_rclone(mut cmd: Command, limit: Duration) -> Result<(), String> {
-    let child = cmd
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("can't run rclone: {e}"))?;
-    let out = tokio::time::timeout(limit, child.wait_with_output())
-        .await
-        .map_err(|_| "rclone took too long".to_string())?
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
+    // Keep rclone's last message as it comes, so a run that has to be
+    // stopped can still say why it was stuck (a full Drive, a rate limit).
+    let last = Arc::new(Mutex::new(String::new()));
+    let reader = child.stderr.take().map(|err| {
+        let last = last.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.trim().is_empty() {
+                    *last.lock().unwrap() = line.chars().take(300).collect();
+                }
+            }
+        })
+    });
+    let status = match tokio::time::timeout(limit, child.wait()).await {
+        Ok(s) => s.map_err(|e| e.to_string())?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let why = last.lock().unwrap().clone();
+            return Err(format!(
+                "rclone took over {} min and was stopped{}",
+                limit.as_secs() / 60,
+                if why.is_empty() {
+                    String::new()
+                } else {
+                    format!("; its last message: {why}")
+                }
+            ));
+        }
+    };
+    if let Some(r) = reader {
+        let _ = r.await;
+    }
+    if status.success() {
         Ok(())
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(err
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("rclone failed")
-            .chars()
-            .take(300)
-            .collect())
+        let why = last.lock().unwrap().clone();
+        Err(if why.is_empty() {
+            "rclone failed".to_string()
+        } else {
+            why
+        })
     }
 }
 
@@ -838,6 +865,25 @@ fn closed_clips(folder: &Path) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn stuck_rclone_says_why() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo 'ERROR : quota exceeded' >&2; sleep 30"]);
+        let e = run_rclone(cmd, Duration::from_secs(2)).await.unwrap_err();
+        assert!(e.contains("was stopped"), "{e}");
+        assert!(e.contains("quota exceeded"), "{e}");
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo 'ERROR : bad token' >&2; exit 1"]);
+        let e = run_rclone(cmd, Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(e, "ERROR : bad token");
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "true"]);
+        run_rclone(cmd, Duration::from_secs(5)).await.unwrap();
+    }
+
     use super::*;
 
     #[test]
