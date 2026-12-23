@@ -4,6 +4,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/widgets.dart' show ImageProvider, NetworkImage;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -99,6 +100,10 @@ class Api {
       {if (_cookie != null) 'Cookie': _cookie!};
 
   Uri uri(String path) => Uri.parse('$baseUrl$path');
+
+  /// A picture from the recorder, loaded with the session cookie.
+  ImageProvider image(Uri uri) =>
+      NetworkImage(uri.toString(), headers: mediaHeaders);
 
   static String normalise(String server) {
     var s = server.trim();
