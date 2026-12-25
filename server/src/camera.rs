@@ -56,6 +56,8 @@ pub struct Camera {
     zones: Mutex<Vec<crate::zones::Zone>>,
     /// Set while the picture looks covered or turned away.
     tamper: Mutex<Option<String>>,
+    /// The camera is on the network but its video service is off (see reach.rs).
+    video_off: AtomicBool,
 }
 
 impl Camera {
@@ -68,6 +70,7 @@ impl Camera {
             host: Mutex::new(None),
             zones: Mutex::new(Vec::new()),
             tamper: Mutex::new(None),
+            video_off: AtomicBool::new(false),
             status: Mutex::new(Status::Stopped),
             live_ready: Mutex::new(false),
             wanted,
@@ -141,6 +144,12 @@ impl Camera {
     }
     pub fn audio(&self) -> bool {
         self.audio.load(Ordering::SeqCst)
+    }
+    pub fn video_off(&self) -> bool {
+        self.video_off.load(Ordering::SeqCst)
+    }
+    pub fn set_video_off(&self, off: bool) {
+        self.video_off.store(off, Ordering::SeqCst);
     }
     pub fn tamper(&self) -> Option<String> {
         self.tamper.lock().unwrap().clone()
@@ -325,7 +334,28 @@ pub fn now() -> NaiveDateTime {
     t.with_nanosecond(0).unwrap_or(t)
 }
 
-/// Shared "last time ffmpeg said anything" clock, for stall detection.
+/// Follows the "frame=" count in ffmpeg's `-progress` output. Newer ffmpeg
+/// versions keep printing progress while a dead connection sends nothing (a
+/// camera that lost power never closes it), so only a growing count shows
+/// that video is still arriving.
+#[derive(Default)]
+struct FrameCount(u64);
+impl FrameCount {
+    /// True when this line reports more frames than before.
+    fn grew(&mut self, line: &str) -> bool {
+        let Some(n) = line
+            .strip_prefix("frame=")
+            .and_then(|n| n.trim().parse().ok())
+        else {
+            return false;
+        };
+        let grew = n > self.0;
+        self.0 = n;
+        grew
+    }
+}
+
+/// Shared "last sign of life from ffmpeg" clock, for stall detection.
 #[derive(Clone)]
 struct Heartbeat(Arc<Mutex<Instant>>);
 impl Heartbeat {
@@ -581,17 +611,19 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
         let hb = Heartbeat::new();
         {
             let (hb1, cam2) = (hb.clone(), cam.clone());
+            let mut frames = FrameCount::default();
             read_lines(child.stdout.take().unwrap(), move |line| {
+                if !frames.grew(line) {
+                    return;
+                }
                 hb1.beat();
-                // ffmpeg reports progress once it is actually writing frames.
-                if line.starts_with("progress=") && cam2.status() == Status::Starting {
+                if cam2.status() == Status::Starting {
                     cam2.set_status(Status::Recording);
                     *cam2.live_ready.lock().unwrap() = cam2.is_wanted();
                 }
             });
-            let (hb2, cam3) = (hb.clone(), cam.clone());
+            let cam3 = cam.clone();
             read_lines(child.stderr.take().unwrap(), move |line| {
-                hb2.beat();
                 let line = redact_line(line);
                 tracing::warn!("[{}] ffmpeg: {line}", cam3.id());
                 cam3.note_error(&line);
@@ -791,6 +823,7 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>)
             cfg.motion_threshold(&cam.cfg)
         );
 
+        let restarts = cam.restarts();
         let hb = Heartbeat::new();
         {
             let (hb1, cam2, root) = (hb.clone(), cam.clone(), cfg.recordings_dir.clone());
@@ -828,7 +861,12 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>)
             tokio::select! {
                 _ = child.wait() => break false,
                 r = rx.changed() => if r.is_err() || !*rx.borrow() { break true },
-                _ = tick.tick() => if hb.silent_for() > stall { break false },
+                // This ffmpeg only counts frames that moved, so a dead
+                // connection looks like a still picture. The recorder can
+                // tell, so when it had to reconnect, do the same here.
+                _ = tick.tick() => if hb.silent_for() > stall || cam.restarts() != restarts {
+                    break false;
+                },
             }
         };
         terminate(&mut child).await;
@@ -847,6 +885,18 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_new_frames_count_as_video() {
+        let mut f = FrameCount::default();
+        assert!(!f.grew("frame=0"));
+        assert!(f.grew("frame=87"));
+        assert!(!f.grew("progress=continue"));
+        assert!(f.grew("frame=  112"));
+        // The connection died: progress keeps coming, frames don't.
+        assert!(!f.grew("frame=112"));
+        assert!(!f.grew("out_time=00:00:08.000000"));
+    }
 
     #[test]
     fn redacts_passwords() {

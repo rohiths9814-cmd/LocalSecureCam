@@ -638,7 +638,9 @@ impl Alerts {
             return;
         }
         let offline_after = Duration::from_secs(a.offline_after_minutes.max(1) * 60);
-        let mut offline: HashMap<String, NaiveDateTime> = HashMap::new();
+        // Since when each camera has been offline, and whether the alert that
+        // its video is off has gone out.
+        let mut offline: HashMap<String, (NaiveDateTime, bool)> = HashMap::new();
         let mut drive_missing = false;
         let mut disk_low = false;
         let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -709,9 +711,19 @@ impl Alerts {
                         && status != Status::NoStorage
                         && down.is_some_and(|(d, _)| d >= offline_after);
                     match (is_offline, offline.get(cam.id()).copied()) {
+                        // Also sent after a plain offline alert, once the camera
+                        // is back on the network without its video.
+                        (true, told) if cam.video_off() && !told.is_some_and(|(_, v)| v) => {
+                            let since = told
+                                .map(|(t, _)| t)
+                                .or(down.map(|(_, t)| t))
+                                .unwrap_or_else(camera::now);
+                            offline.insert(cam.id().to_string(), (since, true));
+                            self.send(video_off_alert(name, since));
+                        }
                         (true, None) => {
                             let since = down.map(|(_, t)| t).unwrap_or_else(camera::now);
-                            offline.insert(cam.id().to_string(), since);
+                            offline.insert(cam.id().to_string(), (since, false));
                             let why = cam
                                 .last_error()
                                 .map(|(_, e)| format!(" Last error: {e}"))
@@ -729,7 +741,7 @@ impl Alerts {
                                 snapshot: None,
                             });
                         }
-                        (false, Some(since)) => {
+                        (false, Some((since, _))) => {
                             offline.remove(cam.id());
                             if status == Status::Recording {
                                 let mins = (camera::now() - since).num_minutes();
@@ -965,9 +977,35 @@ pub async fn snapshot(ffmpeg: &Path, src: &SnapshotFrom) -> Result<Vec<u8>, Stri
     }
 }
 
+/// The camera answers on the network but offers no video.
+fn video_off_alert(name: &str, since: NaiveDateTime) -> Alert {
+    Alert {
+        picture: None,
+        push: None,
+        title: format!("Camera video off: {name}"),
+        body: format!(
+            "{name} is on, but its video is off, so it hasn't recorded since {}. \
+             Turn the RTSP (or ONVIF) setting off and on in the camera's own app (such as V380).",
+            since.format("%H:%M")
+        ),
+        urgent: true,
+        tags: "warning",
+        snapshot: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_off_alert_says_what_to_do() {
+        let since = NaiveDateTime::parse_from_str("2026-12-25 12:07", "%Y-%m-%d %H:%M").unwrap();
+        let a = video_off_alert("Camera 1", since);
+        assert_eq!(a.title, "Camera video off: Camera 1");
+        assert!(a.urgent);
+        assert!(a.body.contains("since 12:07. Turn the RTSP"));
+    }
 
     #[test]
     fn header_values() {

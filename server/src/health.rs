@@ -147,6 +147,10 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
                 "The recordings drive isn't mounted.".to_string()
             }),
             Status::Starting | Status::Reconnecting => match cam.down_for() {
+                Some((_, t)) if cam.video_off() => Some(format!(
+                    "The camera is on, but its video has been off since {}. Turn the RTSP (or ONVIF) setting off and on in the camera's own app.",
+                    t.format("%H:%M")
+                )),
                 Some((d, t)) if d >= offline_after => Some(format!(
                     "Can't reach the camera since {}.",
                     t.format("%H:%M")

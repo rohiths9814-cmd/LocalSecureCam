@@ -106,6 +106,14 @@ fn knock(ip: Ipv4Addr) {
     }
 }
 
+/// Whether a device answers on the home network right now.
+pub async fn on_network(ip: Ipv4Addr) -> bool {
+    knock(ip);
+    tokio::time::sleep(ANSWER_WAIT).await;
+    let table = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+    answered(&table, ip)
+}
+
 /// True when /proc/net/arp says the phone answered: the entry is complete
 /// (flag 0x2) and has a real hardware address.
 fn answered(table: &str, ip: Ipv4Addr) -> bool {

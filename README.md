@@ -158,6 +158,7 @@ What you get:
 | Person: *camera* | Person detection sees someone (inside `detection.hours`); at most one per camera per `motion_cooldown_minutes` | yes |
 | Motion: *camera* | A new motion event starts (outside `detection.hours` when person detection is on), within `motion_hours` if set; at most one per camera per `motion_cooldown_minutes` | yes |
 | Camera offline | A camera that should be recording hasn't recorded for `offline_after_minutes` | yes |
+| Camera video off | The camera is on the network, but its video (RTSP) has stayed off for a minute or more, as some V380 cameras do after a restart. Turn the RTSP (or ONVIF) setting off and on in the camera's own app. Sent instead of **Camera offline**, or after it if the camera comes back without video | yes |
 | Camera back | It's recording again | quiet |
 | Recording drive missing / back | `require_mount` isn't mounted, or is mounted again | yes / quiet |
 | Recording drive nearly full | Free space falls below `low_disk_percent` | yes |

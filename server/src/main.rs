@@ -18,6 +18,7 @@ mod health;
 mod library;
 mod motion;
 mod presence;
+mod reach;
 mod sightings;
 mod storage;
 mod summary;
@@ -429,6 +430,7 @@ async fn run(cfg: Arc<Config>) {
             cam.clone(),
             alerts.clone(),
         )));
+        workers.push(tokio::spawn(reach::run(cam.clone())));
         // Cameras with recording hours follow their schedule instead of autostart.
         if cfg.record_hours(&cam.cfg).is_none() && cam.cfg.autostart {
             cam.start();

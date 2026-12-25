@@ -212,6 +212,22 @@ pub fn url_ip(url: &str) -> Option<Ipv4Addr> {
     url[start..end].parse().ok()
 }
 
+/// The host and video port of an RTSP URL (None for anything else).
+pub fn host_port(url: &str) -> Option<(String, u16)> {
+    let default = match url.split_once("://")?.0 {
+        "rtsp" => 554,
+        "rtsps" => 322,
+        _ => return None,
+    };
+    let (start, end) = host_span(url)?;
+    let port = url[end..]
+        .strip_prefix(':')
+        .and_then(|p| p.split(['/', '?', '#']).next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(default);
+    Some((url[start..end].to_string(), port))
+}
+
 /// The same URL with its host swapped for `host`.
 pub fn with_host(url: &str, host: &str) -> String {
     match host_span(url) {
@@ -296,6 +312,20 @@ mod tests {
         );
         assert_eq!(url_ip("rtsp://cam.local/live"), None);
         assert_eq!(url_ip("not a url"), None);
+    }
+
+    #[test]
+    fn reads_host_and_port() {
+        let hp = |u| host_port(u).map(|(h, p)| format!("{h} {p}"));
+        assert_eq!(
+            hp("rtsp://admin:p@ss:w0rd@10.0.0.2:8554/s1?x=1").as_deref(),
+            Some("10.0.0.2 8554")
+        );
+        assert_eq!(hp("rtsp://10.0.0.2/live").as_deref(), Some("10.0.0.2 554"));
+        assert_eq!(hp("rtsp://cam.local").as_deref(), Some("cam.local 554"));
+        assert_eq!(hp("rtsps://10.0.0.2/").as_deref(), Some("10.0.0.2 322"));
+        assert_eq!(hp("http://10.0.0.2/"), None);
+        assert_eq!(hp("/tmp/test.mp4"), None);
     }
 
     #[test]
