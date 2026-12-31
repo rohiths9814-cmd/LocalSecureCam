@@ -9,6 +9,10 @@ pub struct Config {
     /// Address the web server listens on.
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Serve the dashboard and the app over HTTPS, with a certificate the Pi
+    /// makes itself. False only makes sense behind a proxy that does HTTPS.
+    #[serde(default = "yes")]
+    pub https: bool,
     /// Where footage is stored, e.g. a folder on the mounted pendrive/SSD.
     pub recordings_dir: PathBuf,
     /// If set, nothing is recorded unless this path is a mounted drive.
@@ -45,6 +49,8 @@ pub struct Config {
     pub detection: DetectionConfig,
     #[serde(default)]
     pub home: HomeConfig,
+    #[serde(default)]
+    pub tamper: TamperConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -61,6 +67,10 @@ pub struct CameraConfig {
     /// Optional low-resolution sub-stream for motion detection.
     #[serde(default)]
     pub motion_url: Option<String>,
+    /// Optional low-quality stream recorded beside the main one and uploaded
+    /// by backup instead of the full clip, to use less data.
+    #[serde(default)]
+    pub backup_url: Option<String>,
     /// Start recording when the app starts.
     #[serde(default = "yes")]
     pub autostart: bool,
@@ -111,10 +121,7 @@ impl Config {
         cam.record_hours.as_deref().and_then(Hours::parse)
     }
     pub fn state_dir(&self) -> PathBuf {
-        self.state_dir
-            .clone()
-            .or_else(|| std::env::var_os("STATE_DIRECTORY").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("/var/lib/localsecurecam"))
+        state_dir_or_default(self.state_dir.clone())
     }
     pub fn keep_days(&self, camera_id: &str) -> i64 {
         self.cameras
@@ -268,6 +275,9 @@ pub struct AlertsConfig {
     pub low_disk_percent: u64,
     /// Attach a picture from the camera.
     pub snapshot: bool,
+    /// Send a summary of the last 24 hours at this time each day, e.g.
+    /// "07:00". Empty turns it off. The app can change it.
+    pub summary_time: String,
     pub telegram: Option<TelegramConfig>,
     pub ntfy: Option<NtfyConfig>,
     /// Push notifications to the LocalSecureCam phone app, through Firebase.
@@ -286,6 +296,7 @@ impl Default for AlertsConfig {
             offline_after_minutes: 2,
             low_disk_percent: 10,
             snapshot: true,
+            summary_time: "07:00".to_string(),
             telegram: None,
             ntfy: None,
             fcm: None,
@@ -370,6 +381,30 @@ impl Default for HomeConfig {
             phones: Vec::new(),
             away_after_minutes: 10,
             check_every_seconds: 30,
+        }
+    }
+}
+
+/// Alerts when a camera is covered, goes dark, or is turned away.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TamperConfig {
+    pub enabled: bool,
+    /// How often each recording camera's picture is checked.
+    pub check_every_seconds: u64,
+    /// Hours spent learning each camera's normal views (day, night) before alerting.
+    pub learn_hours: u64,
+    /// Checks in a row that must look wrong before an alert.
+    pub after_checks: u32,
+}
+
+impl Default for TamperConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            check_every_seconds: 60,
+            learn_hours: 24,
+            after_checks: 3,
         }
     }
 }
@@ -469,6 +504,20 @@ fn yes() -> bool {
     true
 }
 
+fn state_dir_or_default(set: Option<PathBuf>) -> PathBuf {
+    set.or_else(|| std::env::var_os("STATE_DIRECTORY").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/var/lib/localsecurecam"))
+}
+
+/// The state folder a config file names, without checking the rest of it.
+pub fn state_dir_in(path: &Path) -> PathBuf {
+    let set = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+        .and_then(|t| t.get("state_dir")?.as_str().map(PathBuf::from));
+    state_dir_or_default(set)
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path)
@@ -491,6 +540,9 @@ impl Config {
             if let Some(u) = &c.motion_url {
                 c.motion_url = Some(expand(u, lookup)?);
             }
+            if let Some(u) = &c.backup_url {
+                c.backup_url = Some(expand(u, lookup)?);
+            }
         }
         if let Some(t) = &mut self.alerts.telegram {
             t.bot_token = expand(&t.bot_token, lookup)?;
@@ -511,10 +563,11 @@ impl Config {
         use std::os::unix::fs::PermissionsExt;
         let readable = std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o004 != 0);
         let plain = |u: &str| has_password(u) && !u.contains("${");
-        let any = self
-            .cameras
-            .iter()
-            .any(|c| plain(&c.url) || c.motion_url.as_deref().is_some_and(plain));
+        let any = self.cameras.iter().any(|c| {
+            plain(&c.url)
+                || c.motion_url.as_deref().is_some_and(plain)
+                || c.backup_url.as_deref().is_some_and(plain)
+        });
         if readable && any {
             tracing::warn!(
                 "{} has a camera password in it and any user on this machine can read it. \
@@ -594,6 +647,14 @@ impl Config {
             return Err("retention.keep_days must be at least 1".into());
         }
         let a = &self.alerts;
+        if !a.summary_time.trim().is_empty()
+            && crate::summary::parse_time(&a.summary_time).is_none()
+        {
+            return Err(format!(
+                "alerts.summary_time {:?} should look like \"07:00\", or \"\" for none",
+                a.summary_time
+            ));
+        }
         if !a.motion_hours.trim().is_empty() && Hours::parse(&a.motion_hours).is_none() {
             return Err(format!(
                 "alerts.motion_hours {:?} should look like \"22:00-06:00\"",

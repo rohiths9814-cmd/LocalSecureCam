@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 pub const HASH_LOG: &str = "hashes.log";
 /// Clips someone deleted on purpose from the app, one JSON line each.
 pub const DELETE_LOG: &str = "deleted.log";
-const BACKUP_DONE: &str = "backup.done";
+pub const BACKUP_DONE: &str = "backup.done";
 
 // ===================== hashing =====================
 
@@ -509,8 +509,10 @@ pub struct Finisher {
     backup_tx: Option<mpsc::Sender<BackupJob>>,
     /// Clips waiting for upload, so a slow upload isn't queued twice.
     queued: Mutex<HashSet<PathBuf>>,
-    /// Clips whose upload failed, and when (retried after a pause).
-    failed: Mutex<HashMap<PathBuf, Instant>>,
+    /// Clips whose upload failed: when, and how many times in a row. Each
+    /// is tried again after a pause that doubles with every failure, so one
+    /// clip that keeps failing can't hold up the others.
+    failed: Mutex<HashMap<PathBuf, (Instant, u32)>>,
     status: Mutex<BackupStatus>,
 }
 
@@ -568,13 +570,23 @@ impl Finisher {
             return;
         }
         let mut tick = tokio::time::interval(Duration::from_secs(20));
+        let mut last_catch_up: Option<Instant> = None;
         loop {
             tick.tick().await;
             if !crate::storage::storage_ready(&self.cfg) {
                 continue;
             }
+            // Every 10 minutes, a look at older days too.
+            let catch_up = self.backup_tx.is_some()
+                && last_catch_up.is_none_or(|t| t.elapsed() >= Duration::from_secs(600));
+            if catch_up {
+                last_catch_up = Some(Instant::now());
+            }
             for cam in &cameras {
                 self.finish_camera(cam).await;
+                if catch_up {
+                    self.catch_up_backups(cam);
+                }
             }
         }
     }
@@ -629,6 +641,39 @@ impl Finisher {
         }
     }
 
+    /// Clips from earlier days that never made it up (the Pi was off, or
+    /// uploads kept failing) are queued again, oldest first, since cleanup
+    /// reaches those first. Today and yesterday are handled as clips finish.
+    fn catch_up_backups(&self, cam: &Camera) {
+        let yesterday = Local::now().date_naive() - ChronoDuration::days(1);
+        let cam_dir = self.cfg.recordings_dir.join(cam.id());
+        let Ok(days) = std::fs::read_dir(&cam_dir) else {
+            return;
+        };
+        let mut days: Vec<NaiveDate> = days
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(crate::library::parse_date))
+            .filter(|d| *d < yesterday)
+            .collect();
+        days.sort();
+        for day in days {
+            let folder = date_dir(&self.cfg.recordings_dir, cam.id(), day);
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            let backed_up = backed_up_in(&folder);
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| segment_start(n).is_some() && !backed_up.contains(n))
+                .collect();
+            names.sort();
+            for name in names {
+                self.maybe_backup(cam, &folder, &name, day);
+            }
+        }
+    }
+
     fn maybe_backup(&self, cam: &Camera, folder: &Path, name: &str, day: NaiveDate) {
         let path = folder.join(name);
         if self.queued.lock().unwrap().contains(&path) {
@@ -639,7 +684,7 @@ impl Finisher {
             .lock()
             .unwrap()
             .get(&path)
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+            .is_some_and(|(t, n)| t.elapsed() < retry_pause(*n))
         {
             return;
         }
@@ -699,12 +744,46 @@ impl Finisher {
                 job.folder,
                 job.file
             );
+            // The camera's small copy goes up in place of the full clip.
+            let small = if self
+                .cfg
+                .cameras
+                .iter()
+                .any(|c| c.id == job.camera && c.backup_url.is_some())
+            {
+                let s = small_copy_for(&job.local, self.cfg.recording.segment_seconds);
+                if let Some(s) = &s {
+                    // Let the small copy finish its last second, then make it
+                    // play well from the cloud too.
+                    if recently_written(s, Duration::from_secs(20)) {
+                        tokio::time::sleep(Duration::from_secs(25)).await;
+                    }
+                    if let Err(e) = make_seekable(&self.cfg.ffmpeg, s).await {
+                        tracing::debug!("[{}] small copy {}: {e}", job.camera, s.display());
+                    }
+                } else {
+                    tracing::info!(
+                        "[{}] no small copy of {}, uploading the full clip",
+                        job.camera,
+                        job.file
+                    );
+                }
+                s
+            } else {
+                None
+            };
+            let source = small.clone().unwrap_or_else(|| job.local.clone());
             let mut cmd = Command::new(&b.rclone);
-            cmd.arg("copyto").arg(&job.local).arg(&dest).args([
+            cmd.arg("copyto").arg(&source).arg(&dest).args([
                 "--retries",
                 "3",
                 "--low-level-retries",
                 "5",
+                // A connection that goes quiet fails in minutes, not an hour.
+                "--timeout",
+                "2m",
+                "--contimeout",
+                "30s",
                 "--stats",
                 "0",
                 "-q",
@@ -712,7 +791,8 @@ impl Finisher {
             if !b.bandwidth_limit.trim().is_empty() {
                 cmd.arg("--bwlimit").arg(b.bandwidth_limit.trim());
             }
-            let result = run_rclone(cmd, Duration::from_secs(3600)).await;
+            let size = std::fs::metadata(&source).map_or(0, |m| m.len());
+            let result = run_rclone(cmd, upload_limit(size)).await;
             self.queued.lock().unwrap().remove(&job.local);
             let mut st = self.status.lock().unwrap();
             match result {
@@ -728,10 +808,23 @@ impl Finisher {
                     }
                     st.uploaded += 1;
                     st.last_upload = Some(camera::now());
-                    tracing::info!("[{}] backed up {}", job.camera, job.file);
-                    // rclone checks the upload's size and checksum before it
-                    // reports success, so the Pi's copy is no longer needed.
-                    if b.delete_after_backup {
+                    tracing::info!(
+                        "[{}] backed up {}{}",
+                        job.camera,
+                        job.file,
+                        if small.is_some() {
+                            format!(" (small copy, {} MB)", size / 1_000_000)
+                        } else {
+                            String::new()
+                        }
+                    );
+                    if let Some(s) = &small {
+                        // The cloud has only the small copy, so the full clip
+                        // stays on the Pi until keep_days.
+                        let _ = std::fs::remove_file(s);
+                    } else if b.delete_after_backup {
+                        // rclone checks the upload's size and checksum before
+                        // it reports success, so the Pi's copy is no longer needed.
                         match delete_clip(&job.local, "backup") {
                             Ok(()) => tracing::info!(
                                 "[{}] removed {} from the Pi after backup",
@@ -747,10 +840,10 @@ impl Finisher {
                     }
                 }
                 Err(e) => {
-                    self.failed
-                        .lock()
-                        .unwrap()
-                        .insert(job.local.clone(), Instant::now());
+                    let mut failed = self.failed.lock().unwrap();
+                    let n = failed.get(&job.local).map_or(0, |(_, n)| *n) + 1;
+                    failed.insert(job.local.clone(), (Instant::now(), n));
+                    drop(failed);
                     tracing::warn!("[{}] backup of {} failed: {e}", job.camera, job.file);
                     st.last_error = Some(e);
                     st.last_error_at = Some(camera::now());
@@ -786,30 +879,160 @@ impl Finisher {
     }
 }
 
+/// How many clips in a camera's day folder backup should copy but hasn't
+/// yet. Zero when backup is off or the camera is no longer in the config, so
+/// cleanup is free to delete the folder.
+pub fn unsaved_clips(cfg: &Config, camera: &str, folder: &Path) -> usize {
+    backup_counts(cfg, camera, folder, None).1
+}
+
+/// Clips in a camera's day folder that started inside `window` (or any
+/// time): how many are backed up, and how many backup should copy but
+/// hasn't yet. Both zero when backup is off for the camera.
+pub fn backup_counts(
+    cfg: &Config,
+    camera: &str,
+    folder: &Path,
+    window: Option<(NaiveDateTime, NaiveDateTime)>,
+) -> (usize, usize) {
+    if !cfg.backup.enabled {
+        return (0, 0);
+    }
+    if !cfg.cameras.iter().any(|c| c.id == camera && c.backup) {
+        return (0, 0);
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return (0, 0);
+    };
+    let done = backed_up_in(folder);
+    let inside =
+        |n: &str| segment_start(n).is_some_and(|t| window.is_none_or(|(a, b)| t >= a && t < b));
+    let names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| inside(n))
+        .collect();
+    let saved = names.iter().filter(|n| done.contains(*n)).count();
+    let len = ChronoDuration::seconds(cfg.recording.segment_seconds as i64);
+    let mut events: HashMap<NaiveDate, Vec<crate::motion::MotionEvent>> = HashMap::new();
+    let waiting = names
+        .iter()
+        .filter(|n| !done.contains(*n) && in_backup_hours(cfg, n))
+        .filter(|n| {
+            let Some(start) = segment_start(n) else {
+                return false;
+            };
+            if !cfg.backup.motion_only {
+                return true;
+            }
+            let end = start + len;
+            events
+                .entry(start.date())
+                .or_insert_with(|| read_events(&cfg.recordings_dir, camera, start.date()))
+                .iter()
+                .any(|ev| ev.start < end && ev.end >= start)
+        })
+        .count();
+    (saved, waiting)
+}
+
+/// The small copy of a full clip: the file with the same name in the day's
+/// `small` folder, or else the one that started closest to it (within a
+/// minute), since the two recordings may start a second or two apart.
+pub fn small_copy_for(clip: &Path, segment_seconds: u32) -> Option<PathBuf> {
+    let dir = camera::small_dir(clip.parent()?);
+    let name = clip.file_name()?;
+    let same = dir.join(name);
+    if same.is_file() {
+        return Some(same);
+    }
+    let start = segment_start(name.to_str()?)?;
+    let near = ChronoDuration::seconds(60.min(segment_seconds as i64 / 2));
+    std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().into_string().ok()?;
+            let t = segment_start(&n)?;
+            let gap = (t - start).abs();
+            (gap <= near).then_some((gap, e.path()))
+        })
+        .min_by_key(|(gap, _)| *gap)
+        .map(|(_, p)| p)
+}
+
+fn recently_written(path: &Path, within: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age < within)
+}
+
+/// Pause before trying a clip again after `failures` failed uploads in a
+/// row: 10 minutes, then 20, 40, and at most 2 hours.
+fn retry_pause(failures: u32) -> Duration {
+    let mins = 10u64 << failures.saturating_sub(1).min(4);
+    Duration::from_secs(mins.min(120) * 60)
+}
+
+/// Longest one clip's upload may take: 15 minutes, plus a minute for every
+/// 12 MB (a slow 200 KB/s line), and never more than an hour.
+fn upload_limit(bytes: u64) -> Duration {
+    Duration::from_secs((15 * 60 + bytes / 200_000).min(3600))
+}
+
 async fn run_rclone(mut cmd: Command, limit: Duration) -> Result<(), String> {
-    let child = cmd
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("can't run rclone: {e}"))?;
-    let out = tokio::time::timeout(limit, child.wait_with_output())
-        .await
-        .map_err(|_| "rclone took too long".to_string())?
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
+    // Keep rclone's last message as it comes, so a run that has to be
+    // stopped can still say why it was stuck (a full Drive, a rate limit).
+    let last = Arc::new(Mutex::new(String::new()));
+    let reader = child.stderr.take().map(|err| {
+        let last = last.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.trim().is_empty() {
+                    *last.lock().unwrap() = line.chars().take(300).collect();
+                }
+            }
+        })
+    });
+    let status = match tokio::time::timeout(limit, child.wait()).await {
+        Ok(s) => s.map_err(|e| e.to_string())?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let why = last.lock().unwrap().clone();
+            return Err(format!(
+                "rclone took over {} min and was stopped{}",
+                limit.as_secs() / 60,
+                if why.is_empty() {
+                    String::new()
+                } else {
+                    format!("; its last message: {why}")
+                }
+            ));
+        }
+    };
+    if let Some(r) = reader {
+        let _ = r.await;
+    }
+    if status.success() {
         Ok(())
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(err
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("rclone failed")
-            .chars()
-            .take(300)
-            .collect())
+        let why = last.lock().unwrap().clone();
+        Err(if why.is_empty() {
+            "rclone failed".to_string()
+        } else {
+            why
+        })
     }
 }
 
@@ -838,6 +1061,91 @@ fn closed_clips(folder: &Path) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn small_copy_is_found_by_name_or_nearest_start() {
+        let root = std::env::temp_dir().join(format!("lsc-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let day = root.join("c1").join("2026-12-31");
+        let small = day.join("small");
+        std::fs::create_dir_all(&small).unwrap();
+        for n in ["2026-12-31_18-00-00.mp4", "2026-12-31_18-05-02.mp4"] {
+            std::fs::write(small.join(n), b"x").unwrap();
+        }
+        let found =
+            |n: &str| small_copy_for(&day.join(n), 300).map(|p| p.file_name().unwrap().to_owned());
+        assert_eq!(
+            found("2026-12-31_18-00-00.mp4").unwrap(),
+            "2026-12-31_18-00-00.mp4"
+        );
+        assert_eq!(
+            found("2026-12-31_18-04-58.mp4").unwrap(),
+            "2026-12-31_18-05-02.mp4"
+        );
+        assert_eq!(found("2026-12-31_18-20-00.mp4"), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unsaved_counts_only_clips_backup_wants() {
+        let root = std::env::temp_dir().join(format!("lsc-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("c1").join("2026-12-01");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in [
+            "2026-12-01_21-00-00.mp4",
+            "2026-12-01_21-05-00.mp4",
+            "2026-12-01_12-00-00.mp4",
+        ] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        std::fs::write(dir.join(BACKUP_DONE), "2026-12-01_21-00-00.mp4\n").unwrap();
+        let cfg = |extra: &str| -> Config {
+            toml::from_str(&format!(
+                "recordings_dir = {:?}\n[backup]\nenabled = true\nremote = \"r:x\"\n\
+                 hours = \"18:00-06:00\"\n{extra}\n[[cameras]]\nid = \"c1\"\nurl = \"rtsp://a/\"\n",
+                root.display().to_string()
+            ))
+            .unwrap()
+        };
+        // The noon clip is outside the hours and 21:00 is done, so one waits.
+        assert_eq!(unsaved_clips(&cfg("motion_only = false"), "c1", &dir), 1);
+        // With motion only, a clip without motion isn't waiting.
+        assert_eq!(unsaved_clips(&cfg("motion_only = true"), "c1", &dir), 0);
+        // A camera no longer in the config holds nothing back.
+        assert_eq!(unsaved_clips(&cfg("motion_only = false"), "old", &dir), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn failing_clips_wait_longer_each_time() {
+        assert_eq!(retry_pause(1), Duration::from_secs(600));
+        assert_eq!(retry_pause(2), Duration::from_secs(1200));
+        assert_eq!(retry_pause(3), Duration::from_secs(2400));
+        assert_eq!(retry_pause(9), Duration::from_secs(7200));
+        assert_eq!(upload_limit(0), Duration::from_secs(900));
+        assert_eq!(upload_limit(150_000_000), Duration::from_secs(1650));
+        assert_eq!(upload_limit(5_000_000_000), Duration::from_secs(3600));
+    }
+
+    #[tokio::test]
+    async fn stuck_rclone_says_why() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo 'ERROR : quota exceeded' >&2; sleep 30"]);
+        let e = run_rclone(cmd, Duration::from_secs(2)).await.unwrap_err();
+        assert!(e.contains("was stopped"), "{e}");
+        assert!(e.contains("quota exceeded"), "{e}");
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo 'ERROR : bad token' >&2; exit 1"]);
+        let e = run_rclone(cmd, Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(e, "ERROR : bad token");
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "true"]);
+        run_rclone(cmd, Duration::from_secs(5)).await.unwrap();
+    }
+
     use super::*;
 
     #[test]

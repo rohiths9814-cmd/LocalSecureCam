@@ -125,38 +125,69 @@ fn remove(path: &Path) -> bool {
 /// Deletes footage older than `keep_days` (per camera if set), then the oldest days (across all
 /// cameras) until free space is back above `min_free_percent`. Today's
 /// folders are never deleted.
+///
+/// With backup on, a day that still has clips waiting to be uploaded is kept
+/// past `keep_days`, and is deleted for space only once every day that is
+/// safely backed up is gone, since recording must go on.
 pub fn cleanup(cfg: &Config) {
     let root = &cfg.recordings_dir;
     if !storage_ready(cfg) || !root.is_dir() {
         return;
     }
     let today = Local::now().date_naive();
-    let too_old = |d: &NaiveDate, p: &Path| {
-        let cam = p
-            .parent()
+    let camera_of = |p: &Path| -> String {
+        p.parent()
             .and_then(|c| c.file_name())
             .and_then(|c| c.to_str())
-            .unwrap_or("");
-        *d < today - Duration::days(cfg.keep_days(cam))
+            .unwrap_or("")
+            .to_string()
     };
+    let unsaved = |p: &Path| crate::finisher::unsaved_clips(cfg, &camera_of(p), p);
 
     let mut folders = date_folders(root);
-    folders.retain(|(d, p)| !(too_old(d, p) && remove(p)));
+    folders.retain(|(d, p)| {
+        if *d >= today - Duration::days(cfg.keep_days(&camera_of(p))) {
+            return true;
+        }
+        let n = unsaved(p);
+        if n > 0 {
+            tracing::info!(
+                "cleanup: keeping {} past keep_days: {n} clip(s) not backed up yet",
+                p.display()
+            );
+            return true;
+        }
+        !remove(p)
+    });
 
     folders.retain(|(d, _)| *d != today);
     folders.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut queue = folders.into_iter();
-    while free_percent(root).is_some_and(|f| f < cfg.retention.min_free_percent) {
-        match queue.next() {
-            Some((_, p)) => {
-                // A failed delete moves on to the next folder instead of retrying forever.
-                remove(&p);
-            }
-            None => {
-                tracing::warn!("cleanup: disk still low on space, only today's footage is left");
-                break;
-            }
+    let low = || free_percent(root).is_some_and(|f| f < cfg.retention.min_free_percent);
+    if !low() {
+        return;
+    }
+    // Days that are safely backed up (or don't need to be) go first.
+    let (saved, waiting): (Vec<_>, Vec<_>) =
+        folders.into_iter().partition(|(_, p)| unsaved(p) == 0);
+    for (_, p) in saved {
+        if !low() {
+            return;
         }
+        // A failed delete moves on to the next folder instead of retrying forever.
+        remove(&p);
+    }
+    for (_, p) in waiting {
+        if !low() {
+            return;
+        }
+        tracing::warn!(
+            "cleanup: the drive is nearly full, so {} goes before it was backed up",
+            p.display()
+        );
+        remove(&p);
+    }
+    if low() {
+        tracing::warn!("cleanup: disk still low on space, only today's footage is left");
     }
 }
 
@@ -182,6 +213,52 @@ mod tests {
         f.sort();
         assert_eq!(f.len(), 2);
         assert!(f[0].1.ends_with("camera2/2026-12-01"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn old_days_wait_for_their_backup() {
+        let root = std::env::temp_dir().join(format!("lsc-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = Local::now().date_naive() - Duration::days(30);
+        let day = old.format("%Y-%m-%d").to_string();
+        let clip = format!("{}_21-00-00.mp4", day);
+        // camera1's old day has a clip that never went up; camera2's went up.
+        for cam in ["camera1", "camera2"] {
+            let dir = root.join(cam).join(&day);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(&clip), b"x").unwrap();
+        }
+        std::fs::write(
+            root.join("camera2")
+                .join(&day)
+                .join(crate::finisher::BACKUP_DONE),
+            format!("{clip}\n"),
+        )
+        .unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "recordings_dir = {:?}\n[retention]\nkeep_days = 7\nmin_free_percent = 0\n\
+             [backup]\nenabled = true\nremote = \"r:x\"\nmotion_only = false\n\
+             [[cameras]]\nid = \"camera1\"\nurl = \"rtsp://a/\"\n\
+             [[cameras]]\nid = \"camera2\"\nurl = \"rtsp://b/\"\n",
+            root.display().to_string()
+        ))
+        .unwrap();
+        cleanup(&cfg);
+        assert!(
+            root.join("camera1").join(&day).is_dir(),
+            "kept until backed up"
+        );
+        assert!(
+            !root.join("camera2").join(&day).exists(),
+            "backed up, so deleted"
+        );
+
+        // With backup off, old footage goes as before.
+        let mut off = cfg.clone();
+        off.backup.enabled = false;
+        cleanup(&off);
+        assert!(!root.join("camera1").join(&day).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

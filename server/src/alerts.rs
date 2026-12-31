@@ -56,7 +56,7 @@ pub struct SnapshotFrom {
 impl SnapshotFrom {
     pub fn camera(cfg: &Config, cam: &Camera, delay: Duration) -> SnapshotFrom {
         SnapshotFrom {
-            url: cam.cfg.url.clone(),
+            url: cam.current_cfg().url,
             live_dir: (cfg.live.enabled && cam.live_ready()).then(|| cfg.live.dir.join(cam.id())),
             delay,
         }
@@ -91,6 +91,8 @@ pub struct Alerts {
     presence: Option<Arc<crate::presence::Presence>>,
     /// Phones that turned on app alerts.
     pub phones: Phones,
+    /// When the morning summary goes out.
+    pub summary: crate::summary::Summary,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -121,8 +123,9 @@ fn save_armed(cfg: &Config, armed: bool) -> std::io::Result<()> {
 
 impl Alerts {
     /// Starts the background sender when alerts are enabled. Must be called
-    /// inside the tokio runtime.
-    pub fn new(cfg: Arc<Config>) -> Arc<Alerts> {
+    /// inside the tokio runtime. `password_key` ties the phones that get app
+    /// alerts to the current password (see [`Phones::load`]).
+    pub fn new(cfg: Arc<Config>, password_key: Option<&str>) -> Arc<Alerts> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
@@ -166,7 +169,8 @@ impl Alerts {
             last_check: Mutex::new(HashMap::new()),
             fcm,
             presence: crate::presence::Presence::new(&cfg.home),
-            phones: Phones::load(cfg.state_dir().join("push_tokens.json")),
+            phones: Phones::load(cfg.state_dir().join("push_tokens.json"), password_key),
+            summary: crate::summary::Summary::new(&cfg),
             tx,
             client,
             last_motion: Mutex::new(HashMap::new()),
@@ -357,6 +361,7 @@ impl Alerts {
         let root = self.cfg.recordings_dir.clone();
         let id = cam.id().to_string();
         let turn = cam.cfg.person_rotate;
+        let zones = cam.zones();
         let found = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
             // The saved picture and the alert show it turned too, so people stand upright.
@@ -365,8 +370,19 @@ impl Alerts {
             let mut people = det.people(&jpeg, (min * 0.4).max(0.1))?;
             let closest = people.iter().map(|p| p.score).fold(0.0, f32::max);
             people.retain(|p| p.score >= min);
+            let mut outside = 0;
+            if !zones.is_empty() && !people.is_empty() {
+                let (w, h) = image::ImageReader::new(std::io::Cursor::new(&jpeg))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|r| r.into_dimensions().ok())
+                    .unwrap_or((0, 0));
+                let before = people.len();
+                people.retain(|p| crate::zones::counts(&zones, p, w, h, turn));
+                outside = before - people.len();
+            }
             if people.is_empty() {
-                return Ok::<_, String>(Err((closest, started.elapsed())));
+                return Ok::<_, String>(Err((closest, outside, started.elapsed())));
             }
             let marked = crate::detect::mark_people(&jpeg, &people).unwrap_or(jpeg);
             let best = people.iter().map(|p| p.score).fold(0.0, f32::max);
@@ -378,8 +394,10 @@ impl Alerts {
         .map_err(|e| e.to_string())??;
         let (s, marked) = match found {
             Ok(found) => found,
-            Err((closest, took)) => {
-                let guess = if closest > 0.0 {
+            Err((closest, outside, took)) => {
+                let guess = if outside > 0 {
+                    format!("{outside} outside the watch zones")
+                } else if closest > 0.0 {
                     format!(
                         "closest guess {:.0}%, needs {:.0}%",
                         closest * 100.0,
@@ -621,7 +639,9 @@ impl Alerts {
             return;
         }
         let offline_after = Duration::from_secs(a.offline_after_minutes.max(1) * 60);
-        let mut offline: HashMap<String, NaiveDateTime> = HashMap::new();
+        // Since when each camera has been offline, and whether the alert that
+        // its video is off has gone out.
+        let mut offline: HashMap<String, (NaiveDateTime, bool)> = HashMap::new();
         let mut drive_missing = false;
         let mut disk_low = false;
         let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -692,9 +712,19 @@ impl Alerts {
                         && status != Status::NoStorage
                         && down.is_some_and(|(d, _)| d >= offline_after);
                     match (is_offline, offline.get(cam.id()).copied()) {
+                        // Also sent after a plain offline alert, once the camera
+                        // is back on the network without its video.
+                        (true, told) if cam.video_off() && !told.is_some_and(|(_, v)| v) => {
+                            let since = told
+                                .map(|(t, _)| t)
+                                .or(down.map(|(_, t)| t))
+                                .unwrap_or_else(camera::now);
+                            offline.insert(cam.id().to_string(), (since, true));
+                            self.send(video_off_alert(name, since));
+                        }
                         (true, None) => {
                             let since = down.map(|(_, t)| t).unwrap_or_else(camera::now);
-                            offline.insert(cam.id().to_string(), since);
+                            offline.insert(cam.id().to_string(), (since, false));
                             let why = cam
                                 .last_error()
                                 .map(|(_, e)| format!(" Last error: {e}"))
@@ -712,7 +742,7 @@ impl Alerts {
                                 snapshot: None,
                             });
                         }
-                        (false, Some(since)) => {
+                        (false, Some((since, _))) => {
                             offline.remove(cam.id());
                             if status == Status::Recording {
                                 let mins = (camera::now() - since).num_minutes();
@@ -948,9 +978,35 @@ pub async fn snapshot(ffmpeg: &Path, src: &SnapshotFrom) -> Result<Vec<u8>, Stri
     }
 }
 
+/// The camera answers on the network but offers no video.
+fn video_off_alert(name: &str, since: NaiveDateTime) -> Alert {
+    Alert {
+        picture: None,
+        push: None,
+        title: format!("Camera video off: {name}"),
+        body: format!(
+            "{name} is on, but its video is off, so it hasn't recorded since {}. \
+             Turn the RTSP (or ONVIF) setting off and on in the camera's own app (such as V380).",
+            since.format("%H:%M")
+        ),
+        urgent: true,
+        tags: "warning",
+        snapshot: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_off_alert_says_what_to_do() {
+        let since = NaiveDateTime::parse_from_str("2026-12-25 12:07", "%Y-%m-%d %H:%M").unwrap();
+        let a = video_off_alert("Camera 1", since);
+        assert_eq!(a.title, "Camera video off: Camera 1");
+        assert!(a.urgent);
+        assert!(a.body.contains("since 12:07. Turn the RTSP"));
+    }
 
     #[test]
     fn header_values() {

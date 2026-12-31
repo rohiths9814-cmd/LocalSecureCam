@@ -4,9 +4,13 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/widgets.dart' show ImageProvider, NetworkImage;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'trust.dart';
+import 'video_proxy.dart';
 
 class ApiException implements Exception {
   ApiException(this.status, this.message);
@@ -25,7 +29,10 @@ class Camera {
         live = j['live'] as bool,
         lastMotion = j['lastMotion'] as String?,
         schedule = j['schedule'] as String?,
-        audio = (j['audio'] as bool?) ?? false;
+        audio = (j['audio'] as bool?) ?? false,
+        zones = ((j['zones'] as List?) ?? const [])
+            .map((z) => Zone.fromJson(z as Map<String, dynamic>))
+            .toList();
   final String id;
   final String name;
   final String status;
@@ -34,6 +41,24 @@ class Camera {
   final String? lastMotion;
   final String? schedule;
   final bool audio;
+
+  /// Where on the picture a person counts. Empty means the whole picture.
+  final List<Zone> zones;
+}
+
+/// A watch zone, as fractions (0 to 1) of the camera's picture.
+class Zone {
+  const Zone(this.x, this.y, this.w, this.h);
+  Zone.fromJson(Map<String, dynamic> j)
+      : x = (j['x'] as num).toDouble(),
+        y = (j['y'] as num).toDouble(),
+        w = (j['w'] as num).toDouble(),
+        h = (j['h'] as num).toDouble();
+  final double x;
+  final double y;
+  final double w;
+  final double h;
+  Map<String, dynamic> toJson() => {'x': x, 'y': y, 'w': w, 'h': h};
 }
 
 class Clip {
@@ -86,7 +111,7 @@ class Api {
 
   static const _storage = FlutterSecureStorage();
 
-  /// e.g. http://192.168.31.10:8080
+  /// e.g. https://192.168.31.10:8080
   final String baseUrl;
   String? _cookie;
   String? _csrf;
@@ -100,9 +125,16 @@ class Api {
 
   Uri uri(String path) => Uri.parse('$baseUrl$path');
 
+  /// A picture from the recorder, loaded with the session cookie.
+  ImageProvider image(Uri uri) =>
+      NetworkImage(uri.toString(), headers: mediaHeaders);
+
+  /// The recorder's address as typed, tidied up. It's always https, also when
+  /// the address was typed or saved with http by an older version.
   static String normalise(String server) {
     var s = server.trim();
-    if (!s.startsWith('http://') && !s.startsWith('https://')) s = 'http://$s';
+    if (s.startsWith('http://')) s = s.substring('http://'.length);
+    if (!s.startsWith('https://')) s = 'https://$s';
     while (s.endsWith('/')) {
       s = s.substring(0, s.length - 1);
     }
@@ -115,6 +147,12 @@ class Api {
     final server = prefs.getString('server');
     final cookie = await _storage.read(key: 'cookie');
     if (server == null || cookie == null) return null;
+    // Saved by a version that didn't encrypt: sign in again, which checks
+    // the recorder's security code first.
+    if (!server.startsWith('https://')) {
+      await _storage.delete(key: 'cookie');
+      return null;
+    }
     final api = Api._(server, cookie, null);
     try {
       final s = await api._get('/api/session') as Map<String, dynamic>;
@@ -125,14 +163,18 @@ class Api {
     }
   }
 
+  /// The last recorder's address, the way people type it.
   static Future<String?> lastServer() async =>
-      (await SharedPreferences.getInstance()).getString('server');
+      (await SharedPreferences.getInstance())
+          .getString('server')
+          ?.replaceFirst(RegExp('^https?://'), '');
 
   static Future<String?> lastUser() async =>
       (await SharedPreferences.getInstance()).getString('username');
 
   /// Signs in. The password isn't stored; only the session cookie is,
-  /// in the phone's secure storage.
+  /// in the phone's secure storage. Check the recorder's certificate with
+  /// [Trust] first: this fails for one that hasn't been accepted.
   static Future<Api> login(
       String server, String username, String password) async {
     final base = normalise(server);
@@ -163,8 +205,12 @@ class Api {
     } catch (_) {}
     _cookie = null;
     _csrf = null;
+    await VideoProxy.stop();
     await _storage.delete(key: 'cookie');
   }
+
+  /// Where the phone's video player can play [uri] from.
+  Future<Uri> playable(Uri uri) => VideoProxy.local(uri, mediaHeaders);
 
   static String _error(http.Response res) {
     try {
@@ -309,6 +355,10 @@ class Api {
       final server = prefs.getString('server');
       final cookie = await _storage.read(key: 'cookie');
       if (server == null || cookie == null) return null;
+      if (!server.startsWith('https://')) return null;
+      // Away from home, another device can sit at the recorder's address.
+      // This makes sure the sign-in only ever goes to the recorder itself.
+      await Trust.load();
       final api = Api._(server, cookie, null);
       final res = await http.get(api.personPictureUri(camera, date, picture),
           headers: {'Cookie': cookie}).timeout(const Duration(seconds: 6));
@@ -332,6 +382,34 @@ class Api {
     final r =
         await _post('${_cam(id)}/audio', {'on': on}) as Map<String, dynamic>;
     return r['warning'] as String?;
+  }
+
+  /// Sets a camera's watch zones. Returns a warning if the server couldn't
+  /// save them.
+  Future<String?> setZones(String id, List<Zone> zones) async {
+    final r = await _post('${_cam(id)}/zones', {
+      'zones': zones.map((z) => z.toJson()).toList()
+    }) as Map<String, dynamic>;
+    return r['warning'] as String?;
+  }
+
+  /// Sets when the morning summary goes out ("07:00"), or "" to turn it
+  /// off. Returns a warning if the server couldn't save the choice.
+  Future<String?> setSummaryTime(String time) async {
+    final r = await _post('/api/alerts/summary', {'time': time})
+        as Map<String, dynamic>;
+    return r['warning'] as String?;
+  }
+
+  /// Sends the summary of the last 24 hours now. Returns its title, text,
+  /// and whether it went out as an alert.
+  Future<({String title, String body, bool sent})> sendSummary() async {
+    final r = await _post('/api/alerts/summary/send') as Map<String, dynamic>;
+    return (
+      title: r['title'] as String,
+      body: r['body'] as String,
+      sent: r['sent'] == true,
+    );
   }
 
   /// Returns a warning if the server couldn't save the choice.

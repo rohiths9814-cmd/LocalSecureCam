@@ -8,6 +8,12 @@
 # Run it as your normal user (it uses sudo when it needs to). Running it again
 # after a `git pull` rebuilds the server and restarts it, and keeps your
 # settings and password.
+#
+# The recorder runs as a user of its own, "localsecurecam", so other programs
+# on the Pi can't read the clips or passwords. To run it as you instead, the
+# way older versions did:
+#
+#   ./scripts/install.sh --as-me
 set -euo pipefail
 
 # shellcheck source=lib.sh
@@ -16,6 +22,12 @@ MIN_RUST="1.85.0" # edition 2024
 
 [ "$(id -u)" -ne 0 ] || die "run this as your normal user, not with sudo. It asks for sudo itself."
 [ -f "$REPO/server/Cargo.toml" ] || die "can't find server/Cargo.toml. Run this from inside the LocalSecureCam folder."
+AS_ME=0
+case "${1:-}" in
+  '') ;;
+  --as-me) AS_ME=1 ;;
+  *) die "unknown option $1. The only one is --as-me." ;;
+esac
 command -v apt-get >/dev/null || die "this script needs a Debian-based system such as Raspberry Pi OS."
 
 case "$(uname -m)" in
@@ -84,6 +96,15 @@ else
     warn "couldn't download the person model; person detection stays off until this script runs again."
   fi
   rm -f "$TMP_MODEL"
+fi
+
+# --- 3c. The user it runs as ---------------------------------------------------
+if [ "$AS_ME" = 1 ]; then
+  use_user "$ME"
+  warn "running the recorder as $ME, so anything else that runs as $ME can read its clips and passwords."
+else
+  make_own_user
+  use_user "$OWN_USER"
 fi
 
 # --- 4. Settings ---------------------------------------------------------------

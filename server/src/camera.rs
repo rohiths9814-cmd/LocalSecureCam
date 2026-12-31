@@ -49,6 +49,15 @@ pub struct Camera {
     audio: AtomicBool,
     /// Asks the recorder to restart ffmpeg so a changed setting takes effect.
     restart: tokio::sync::Notify,
+    /// The address the camera was last found at, when it differs from the
+    /// one in config.toml (see finder.rs).
+    host: Mutex<Option<String>>,
+    /// Watch zones for person detection (empty: the whole picture).
+    zones: Mutex<Vec<crate::zones::Zone>>,
+    /// Set while the picture looks covered or turned away.
+    tamper: Mutex<Option<String>>,
+    /// The camera is on the network but its video service is off (see reach.rs).
+    video_off: AtomicBool,
 }
 
 impl Camera {
@@ -58,6 +67,10 @@ impl Camera {
             cfg,
             audio: AtomicBool::new(audio),
             restart: tokio::sync::Notify::new(),
+            host: Mutex::new(None),
+            zones: Mutex::new(Vec::new()),
+            tamper: Mutex::new(None),
+            video_off: AtomicBool::new(false),
             status: Mutex::new(Status::Stopped),
             live_ready: Mutex::new(false),
             wanted,
@@ -131,6 +144,43 @@ impl Camera {
     }
     pub fn audio(&self) -> bool {
         self.audio.load(Ordering::SeqCst)
+    }
+    pub fn video_off(&self) -> bool {
+        self.video_off.load(Ordering::SeqCst)
+    }
+    pub fn set_video_off(&self, off: bool) {
+        self.video_off.store(off, Ordering::SeqCst);
+    }
+    pub fn tamper(&self) -> Option<String> {
+        self.tamper.lock().unwrap().clone()
+    }
+    pub fn set_tamper(&self, problem: Option<String>) {
+        *self.tamper.lock().unwrap() = problem;
+    }
+    pub fn zones(&self) -> Vec<crate::zones::Zone> {
+        self.zones.lock().unwrap().clone()
+    }
+    pub fn set_zones(&self, zones: Vec<crate::zones::Zone>) {
+        *self.zones.lock().unwrap() = zones;
+    }
+    /// The address the camera moved to, if it isn't the one in config.toml.
+    pub fn host(&self) -> Option<String> {
+        self.host.lock().unwrap().clone()
+    }
+    /// Points recording, motion and pictures at another address. ffmpeg
+    /// picks it up on its next reconnect.
+    pub fn set_host(&self, host: Option<String>) {
+        *self.host.lock().unwrap() = host;
+    }
+    /// The camera's settings with its stream addresses following [`Camera::host`].
+    pub fn current_cfg(&self) -> CameraConfig {
+        let mut c = self.cfg.clone();
+        if let Some(h) = self.host() {
+            c.url = crate::finder::with_host(&c.url, &h);
+            c.motion_url = c.motion_url.map(|u| crate::finder::with_host(&u, &h));
+            c.backup_url = c.backup_url.map(|u| crate::finder::with_host(&u, &h));
+        }
+        c
     }
     /// Turns sound recording on or off. A running recording restarts with
     /// the new setting (the current clip is closed cleanly first).
@@ -285,7 +335,28 @@ pub fn now() -> NaiveDateTime {
     t.with_nanosecond(0).unwrap_or(t)
 }
 
-/// Shared "last time ffmpeg said anything" clock, for stall detection.
+/// Follows the "frame=" count in ffmpeg's `-progress` output. Newer ffmpeg
+/// versions keep printing progress while a dead connection sends nothing (a
+/// camera that lost power never closes it), so only a growing count shows
+/// that video is still arriving.
+#[derive(Default)]
+struct FrameCount(u64);
+impl FrameCount {
+    /// True when this line reports more frames than before.
+    fn grew(&mut self, line: &str) -> bool {
+        let Some(n) = line
+            .strip_prefix("frame=")
+            .and_then(|n| n.trim().parse().ok())
+        else {
+            return false;
+        };
+        let grew = n > self.0;
+        self.0 = n;
+        grew
+    }
+}
+
+/// Shared "last sign of life from ffmpeg" clock, for stall detection.
 #[derive(Clone)]
 struct Heartbeat(Arc<Mutex<Instant>>);
 impl Heartbeat {
@@ -515,36 +586,45 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
         let live = prepare_live_dir(&cfg, &id);
 
         cam.set_status(Status::Starting);
-        let mut child =
-            match record_command(&cfg, &cam.cfg, cam.audio(), &out_dir, live.as_deref()).spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::error!("[{id}] can't start ffmpeg ({}): {e}", cfg.ffmpeg.display());
-                    cam.set_status(Status::Reconnecting);
-                    sleep_unless_stopped(reconnect, &mut rx).await;
-                    continue;
-                }
-            };
+        let mut child = match record_command(
+            &cfg,
+            &cam.current_cfg(),
+            cam.audio(),
+            &out_dir,
+            live.as_deref(),
+        )
+        .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("[{id}] can't start ffmpeg ({}): {e}", cfg.ffmpeg.display());
+                cam.set_status(Status::Reconnecting);
+                sleep_unless_stopped(reconnect, &mut rx).await;
+                continue;
+            }
+        };
         tracing::info!(
             "[{id}] recording {} to {}",
-            redact(&cam.cfg.url),
+            redact(&cam.current_cfg().url),
             out_dir.display()
         );
 
         let hb = Heartbeat::new();
         {
             let (hb1, cam2) = (hb.clone(), cam.clone());
+            let mut frames = FrameCount::default();
             read_lines(child.stdout.take().unwrap(), move |line| {
+                if !frames.grew(line) {
+                    return;
+                }
                 hb1.beat();
-                // ffmpeg reports progress once it is actually writing frames.
-                if line.starts_with("progress=") && cam2.status() == Status::Starting {
+                if cam2.status() == Status::Starting {
                     cam2.set_status(Status::Recording);
                     *cam2.live_ready.lock().unwrap() = cam2.is_wanted();
                 }
             });
-            let (hb2, cam3) = (hb.clone(), cam.clone());
+            let cam3 = cam.clone();
             read_lines(child.stderr.take().unwrap(), move |line| {
-                hb2.beat();
                 let line = redact_line(line);
                 tracing::warn!("[{}] ffmpeg: {line}", cam3.id());
                 cam3.note_error(&line);
@@ -604,6 +684,156 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
     }
 }
 
+// ===================== small copies for backup =====================
+
+/// Where a day's small copies go: a `small` folder inside the day folder.
+pub fn small_dir(day_dir: &Path) -> PathBuf {
+    day_dir.join("small")
+}
+
+fn small_command(cfg: &Config, url: &str, audio: bool, out_dir: &Path) -> Command {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(input_args(url));
+    args.extend(
+        [
+            "-fflags",
+            "+genpts",
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
+        .map(String::from),
+    );
+    args.extend(["-i".into(), url.to_string()]);
+    args.extend(stream_args(audio));
+    args.extend(
+        [
+            "-f",
+            "segment",
+            "-segment_format_options",
+            "movflags=+frag_keyframe+empty_moov+default_base_moof",
+            // Cut at the same clock times as the full clips, so each small
+            // copy has the same name as its full clip.
+            "-segment_atclocktime",
+            "1",
+            "-reset_timestamps",
+            "1",
+            "-strftime",
+            "1",
+        ]
+        .map(String::from),
+    );
+    args.extend([
+        "-segment_time".into(),
+        cfg.recording.segment_seconds.to_string(),
+    ]);
+    args.push(
+        out_dir
+            .join("%Y-%m-%d_%H-%M-%S.mp4")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let mut cmd = Command::new(&cfg.ffmpeg);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+/// Records the camera's `backup_url` stream into the day's `small` folder
+/// while the camera records, for backup to upload instead of the full clip.
+pub async fn run_small_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
+    if cam.cfg.backup_url.is_none() || !cfg.backup.enabled || !cam.cfg.backup {
+        return;
+    }
+    let id = cam.id().to_string();
+    let mut rx = cam.wanted.subscribe();
+    let stall = Duration::from_secs(cfg.recording.stall_timeout_seconds);
+    let reconnect = Duration::from_secs(cfg.recording.reconnect_delay_seconds.max(5));
+    // Only record while backup copies clips (a minute early, so the first
+    // clip of the night has its small copy too).
+    let hours = crate::config::Hours::parse(&cfg.backup.hours);
+    let in_hours = move || {
+        hours.is_none_or(|h| {
+            let t = Local::now().naive_local();
+            h.contains(t.time()) || h.contains((t + ChronoDuration::minutes(1)).time())
+        })
+    };
+    loop {
+        if !wait_until_wanted(&mut rx).await {
+            return;
+        }
+        if !storage_ready(&cfg) || !in_hours() {
+            sleep_unless_stopped(Duration::from_secs(30), &mut rx).await;
+            continue;
+        }
+        let day = Local::now().date_naive();
+        let out_dir = small_dir(&crate::library::date_dir(&cfg.recordings_dir, &id, day));
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            tracing::error!("[{id}] can't create {}: {e}", out_dir.display());
+            sleep_unless_stopped(Duration::from_secs(30), &mut rx).await;
+            continue;
+        }
+        let url = cam.current_cfg().backup_url.unwrap_or_default();
+        let mut child = match small_command(&cfg, &url, cam.audio(), &out_dir).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("[{id}] can't start the small copy: {e}");
+                sleep_unless_stopped(reconnect, &mut rx).await;
+                continue;
+            }
+        };
+        tracing::info!("[{id}] small copy for backup from {}", redact(&url));
+        let hb = Heartbeat::new();
+        {
+            let hb1 = hb.clone();
+            let mut frames = FrameCount::default();
+            read_lines(child.stdout.take().unwrap(), move |line| {
+                if frames.grew(line) {
+                    hb1.beat();
+                }
+            });
+            let id2 = id.clone();
+            read_lines(child.stderr.take().unwrap(), move |line| {
+                tracing::warn!("[{id2}] small copy ffmpeg: {}", redact_line(line));
+            });
+        }
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let stopped = loop {
+            tokio::select! {
+                _ = child.wait() => break false,
+                r = rx.changed() => if r.is_err() || !*rx.borrow() { break true },
+                _ = cam.restart.notified() => break false,
+                _ = tick.tick() => {
+                    if hb.silent_for() > stall || Local::now().date_naive() != day || !in_hours() {
+                        break false;
+                    }
+                }
+            }
+        };
+        terminate(&mut child).await;
+        if !stopped && Local::now().date_naive() == day && in_hours() {
+            tracing::warn!(
+                "[{id}] small copy stopped, restarting in {}s",
+                reconnect.as_secs()
+            );
+            sleep_unless_stopped(reconnect, &mut rx).await;
+        }
+    }
+}
+
 // ===================== saved camera settings =====================
 
 /// Sound on/off per camera, as changed from the dashboard. Kept in
@@ -613,6 +843,8 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
 struct SavedCameras {
     #[serde(default)]
     audio: std::collections::BTreeMap<String, bool>,
+    #[serde(default)]
+    zones: std::collections::BTreeMap<String, Vec<crate::zones::Zone>>,
 }
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
@@ -637,12 +869,34 @@ pub fn initial_audio(cfg: &Config, cam: &CameraConfig) -> bool {
         .unwrap_or(cam.audio)
 }
 
+/// Watch zones each camera starts with, as last saved from the app.
+pub fn initial_zones(cfg: &Config, cam: &str) -> Vec<crate::zones::Zone> {
+    load_saved(cfg).zones.remove(cam).unwrap_or_default()
+}
+
 /// Saves a camera's sound setting. The change applies even if this fails;
 /// it just won't survive a restart.
 pub fn save_audio(cfg: &Config, cam: &str, on: bool) -> std::io::Result<()> {
+    update_saved(cfg, |s| {
+        s.audio.insert(cam.to_string(), on);
+    })
+}
+
+/// Saves a camera's watch zones, like [`save_audio`].
+pub fn save_zones(cfg: &Config, cam: &str, zones: &[crate::zones::Zone]) -> std::io::Result<()> {
+    update_saved(cfg, |s| {
+        if zones.is_empty() {
+            s.zones.remove(cam);
+        } else {
+            s.zones.insert(cam.to_string(), zones.to_vec());
+        }
+    })
+}
+
+fn update_saved(cfg: &Config, change: impl FnOnce(&mut SavedCameras)) -> std::io::Result<()> {
     let _guard = SAVE_LOCK.lock().unwrap();
     let mut saved = load_saved(cfg);
-    saved.audio.insert(cam.to_string(), on);
+    change(&mut saved);
     let dir = cfg.state_dir();
     std::fs::create_dir_all(&dir)?;
     let tmp = dir.join("cameras.json.tmp");
@@ -707,7 +961,7 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>)
         if !wait_until_wanted(&mut rx).await {
             return;
         }
-        let mut child = match motion_command(&cfg, &cam.cfg).spawn() {
+        let mut child = match motion_command(&cfg, &cam.current_cfg()).spawn() {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("[{id}] can't start motion detector: {e}");
@@ -720,6 +974,7 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>)
             cfg.motion_threshold(&cam.cfg)
         );
 
+        let restarts = cam.restarts();
         let hb = Heartbeat::new();
         {
             let (hb1, cam2, root) = (hb.clone(), cam.clone(), cfg.recordings_dir.clone());
@@ -757,7 +1012,12 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>)
             tokio::select! {
                 _ = child.wait() => break false,
                 r = rx.changed() => if r.is_err() || !*rx.borrow() { break true },
-                _ = tick.tick() => if hb.silent_for() > stall { break false },
+                // This ffmpeg only counts frames that moved, so a dead
+                // connection looks like a still picture. The recorder can
+                // tell, so when it had to reconnect, do the same here.
+                _ = tick.tick() => if hb.silent_for() > stall || cam.restarts() != restarts {
+                    break false;
+                },
             }
         };
         terminate(&mut child).await;
@@ -776,6 +1036,18 @@ pub async fn run_motion(cfg: Arc<Config>, cam: Arc<Camera>, alerts: Arc<Alerts>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_new_frames_count_as_video() {
+        let mut f = FrameCount::default();
+        assert!(!f.grew("frame=0"));
+        assert!(f.grew("frame=87"));
+        assert!(!f.grew("progress=continue"));
+        assert!(f.grew("frame=  112"));
+        // The connection died: progress keeps coming, frames don't.
+        assert!(!f.grew("frame=112"));
+        assert!(!f.grew("out_time=00:00:08.000000"));
+    }
 
     #[test]
     fn redacts_passwords() {

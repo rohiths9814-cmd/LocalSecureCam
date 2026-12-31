@@ -65,6 +65,8 @@ pub struct AlertsHealth {
     pub armed: bool,
     /// True while you're home (alerts paused); None when [home] isn't set up.
     pub home: Option<bool>,
+    /// When the morning summary goes out, like "07:00"; "" when it's off.
+    pub summary_time: String,
     #[serde(flatten)]
     pub log: AlertLog,
 }
@@ -145,6 +147,10 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
                 "The recordings drive isn't mounted.".to_string()
             }),
             Status::Starting | Status::Reconnecting => match cam.down_for() {
+                Some((_, t)) if cam.video_off() => Some(format!(
+                    "The camera is on, but its video has been off since {}. Turn the RTSP (or ONVIF) setting off and on in the camera's own app.",
+                    t.format("%H:%M")
+                )),
                 Some((d, t)) if d >= offline_after => Some(format!(
                     "Can't reach the camera since {}.",
                     t.format("%H:%M")
@@ -162,6 +168,11 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
             },
             Status::Stopped => None,
         }
+        .or_else(|| {
+            (status == Status::Recording)
+                .then(|| cam.tamper())
+                .flatten()
+        })
     };
     let schedule = cam.cfg.record_hours.clone();
     let note = match (cfg.record_hours(&cam.cfg), status) {
@@ -170,7 +181,12 @@ pub fn camera_health(cfg: &Config, cam: &Camera) -> CameraHealth {
             schedule.as_deref().unwrap_or_default()
         )),
         _ => None,
-    };
+    }
+    .or_else(|| {
+        cam.host().map(|h| {
+            format!("Found at a new address, {h}. A fixed address in your router keeps it there.")
+        })
+    });
     let (err_at, err) = cam
         .last_error()
         .map_or((None, None), |(t, e)| (Some(t), Some(e)));
@@ -238,6 +254,7 @@ pub fn system_health(
             on_motion: cfg.alerts.on_motion,
             armed: alerts.armed(),
             home: alerts.home(),
+            summary_time: alerts.summary.time(),
             log: alerts.log(),
         },
         backup,
