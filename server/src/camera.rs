@@ -335,23 +335,35 @@ pub fn now() -> NaiveDateTime {
     t.with_nanosecond(0).unwrap_or(t)
 }
 
-/// Follows the "frame=" count in ffmpeg's `-progress` output. Newer ffmpeg
+/// Follows how far ffmpeg has got, from its `-progress` output. Newer ffmpeg
 /// versions keep printing progress while a dead connection sends nothing (a
-/// camera that lost power never closes it), so only a growing count shows
-/// that video is still arriving.
+/// camera that lost power never closes it), so only growing numbers show that
+/// video is still arriving.
+///
+/// Many versions (6.1 for one) leave out "frame=" when the video is copied
+/// and not re-encoded, so the time reached counts as well.
 #[derive(Default)]
-struct FrameCount(u64);
-impl FrameCount {
-    /// True when this line reports more frames than before.
+struct VideoProgress {
+    frame: u64,
+    micros: u64,
+}
+impl VideoProgress {
+    /// True when this line shows more video than before.
     fn grew(&mut self, line: &str) -> bool {
-        let Some(n) = line
-            .strip_prefix("frame=")
-            .and_then(|n| n.trim().parse().ok())
-        else {
+        let Some((key, value)) = line.split_once('=') else {
             return false;
         };
-        let grew = n > self.0;
-        self.0 = n;
+        let last = match key {
+            "frame" => &mut self.frame,
+            "out_time_us" => &mut self.micros,
+            _ => return false,
+        };
+        // "N/A" until the first packet.
+        let Ok(n) = value.trim().parse::<u64>() else {
+            return false;
+        };
+        let grew = n > *last;
+        *last = n;
         grew
     }
 }
@@ -612,9 +624,9 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
         let hb = Heartbeat::new();
         {
             let (hb1, cam2) = (hb.clone(), cam.clone());
-            let mut frames = FrameCount::default();
+            let mut video = VideoProgress::default();
             read_lines(child.stdout.take().unwrap(), move |line| {
-                if !frames.grew(line) {
+                if !video.grew(line) {
                     return;
                 }
                 hb1.beat();
@@ -799,9 +811,9 @@ pub async fn run_small_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
         let hb = Heartbeat::new();
         {
             let hb1 = hb.clone();
-            let mut frames = FrameCount::default();
+            let mut video = VideoProgress::default();
             read_lines(child.stdout.take().unwrap(), move |line| {
-                if frames.grew(line) {
+                if video.grew(line) {
                     hb1.beat();
                 }
             });
@@ -1038,15 +1050,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_new_frames_count_as_video() {
-        let mut f = FrameCount::default();
-        assert!(!f.grew("frame=0"));
-        assert!(f.grew("frame=87"));
-        assert!(!f.grew("progress=continue"));
-        assert!(f.grew("frame=  112"));
-        // The connection died: progress keeps coming, frames don't.
-        assert!(!f.grew("frame=112"));
-        assert!(!f.grew("out_time=00:00:08.000000"));
+    fn only_new_video_counts() {
+        let mut v = VideoProgress::default();
+        assert!(!v.grew("frame=0"));
+        assert!(v.grew("frame=12"));
+        // The same count again: the connection is open but sends nothing.
+        assert!(!v.grew("frame=12"));
+        assert!(v.grew("frame=13"));
+        // A copy in ffmpeg 6.1 reports the time reached and no frames.
+        assert!(!v.grew("out_time_us=N/A"));
+        assert!(v.grew("out_time_us=512000"));
+        assert!(!v.grew("out_time_us=512000"));
+        assert!(v.grew("out_time_us=1024000"));
+        for other in ["speed=1x", "total_size=9", "progress=continue", "hello"] {
+            assert!(!v.grew(other));
+        }
+    }
+
+    /// With the real ffmpeg, since what it prints for a copy has changed
+    /// between versions. Skipped where ffmpeg isn't installed.
+    #[test]
+    fn a_copied_video_counts() {
+        let dir = std::env::temp_dir().join(format!("lsc-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("src.ts"), dir.join("%03d.mp4"));
+        let ffmpeg = |args: &[&str]| {
+            std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-nostats", "-loglevel", "error", "-y"])
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+        };
+        let made = ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10",
+            "-t",
+            "3",
+            "-c:v",
+            "mpeg4",
+            src.to_str().unwrap(),
+        ]);
+        if !made.is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: no ffmpeg here");
+            return;
+        }
+        // Copied into segments, as the recorder does.
+        let copied = ffmpeg(&[
+            "-progress",
+            "pipe:1",
+            "-i",
+            src.to_str().unwrap(),
+            "-c:v",
+            "copy",
+            "-f",
+            "segment",
+            out.to_str().unwrap(),
+        ])
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut v = VideoProgress::default();
+        let said = String::from_utf8_lossy(&copied.stdout);
+        assert!(said.lines().any(|l| v.grew(l)), "ffmpeg said:\n{said}");
     }
 
     #[test]
