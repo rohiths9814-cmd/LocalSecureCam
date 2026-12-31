@@ -315,6 +315,22 @@ Clips can be copied as they finish to Google Drive (or anything [rclone](https:/
 
 With `delete_after_backup = true`, a clip is removed from the Pi only after rclone has uploaded it and checked it arrived whole. It's noted in `deleted.log` (by `backup`), so the clip check shows it as deleted on purpose, and it no longer appears in the dashboard or app: watch it in Google Drive instead. Clips outside the backup hours stay on the Pi as usual.
 
+### A small copy for the cloud (less data)
+
+Full clips can be large. Most cameras also send a second, low-quality stream; give it as `backup_url` and the Pi records it beside the full clips and uploads that instead:
+
+```toml
+[[cameras]]
+id = "camera1"
+url = "rtsp://192.168.31.196:554/"
+backup_url = "rtsp://192.168.31.196:554/live/ch00_1"   # V380: ch00_0 is full, ch00_1 is small
+```
+
+- The small copy is copied as it comes from the camera, so it costs the Pi almost no CPU. It's recorded only during `backup.hours`, into a `small` folder inside each day folder, and has the same name in the cloud as its full clip.
+- The full clip stays on the Pi until `keep_days`, even with `delete_after_backup = true`, because the cloud only has the small copy. Each small copy is removed from the Pi once it's uploaded.
+- If a small copy is missing (the second stream was down), the full clip is uploaded instead and the log says so.
+- See what your camera offers with `ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_name,width,height -of compact "rtsp://CAMERA/live/ch00_1"`. The log shows each upload's size, like `backed up ... (small copy, 9 MB)`.
+
 If the Health panel shows `rateLimitExceeded`, Google is limiting rclone's shared app. Make your own free client ID ([rclone's guide](https://rclone.org/drive/#making-your-own-client-id)), then `rclone config`, edit `gdrive`, and enter the client id and secret.
 
 Uploads run one at a time. rclone gives up on a connection that goes quiet for 2 minutes, and a clip's upload is stopped after 15 minutes plus a minute per 12 MB (at most an hour). A failed clip is tried again after 10 minutes, then 20, 40 and so on up to 2 hours, so it can't hold up the others, and the last error, with rclone's own reason, shows on the Health panel. Clips from earlier days that never went up are tried again every 10 minutes, oldest first. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.

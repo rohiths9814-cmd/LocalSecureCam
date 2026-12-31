@@ -246,6 +246,18 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
             c.display_name(),
             camera::redact(&c.url)
         );
+        if let Some(u) = &c.backup_url {
+            println!(
+                "  {:<10} small copy for backup from {}{}",
+                "",
+                camera::redact(u),
+                if !cfg.backup.enabled || !c.backup {
+                    " (not used: backup is off for this camera)"
+                } else {
+                    ""
+                }
+            );
+        }
     }
     let a = &cfg.alerts;
     let mut services = Vec::new();
@@ -425,6 +437,10 @@ async fn run(cfg: Arc<Config>) {
     ));
     for cam in &app.cameras {
         workers.push(tokio::spawn(camera::run_recorder(cfg.clone(), cam.clone())));
+        workers.push(tokio::spawn(camera::run_small_recorder(
+            cfg.clone(),
+            cam.clone(),
+        )));
         workers.push(tokio::spawn(camera::run_motion(
             cfg.clone(),
             cam.clone(),

@@ -139,6 +139,8 @@ url = "rtsp://192.168.31.196:554/"
 # url = "rtsp://admin:${CAMERA1_PASSWORD}@192.168.31.196:554/"
 # A low-resolution sub-stream makes motion detection cheaper, if the camera has one:
 # motion_url = "rtsp://192.168.31.196:554/stream2"
+# A low-quality stream for backup to upload instead of the full clip (less data):
+# backup_url = "rtsp://192.168.31.196:554/live/ch00_1"
 # Optional, per camera:
 # keep_days = 14             # keep this camera's footage longer (default: retention.keep_days)
 # motion = false             # no motion detection on this camera

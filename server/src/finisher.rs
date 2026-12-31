@@ -744,8 +744,37 @@ impl Finisher {
                 job.folder,
                 job.file
             );
+            // The camera's small copy goes up in place of the full clip.
+            let small = if self
+                .cfg
+                .cameras
+                .iter()
+                .any(|c| c.id == job.camera && c.backup_url.is_some())
+            {
+                let s = small_copy_for(&job.local, self.cfg.recording.segment_seconds);
+                if let Some(s) = &s {
+                    // Let the small copy finish its last second, then make it
+                    // play well from the cloud too.
+                    if recently_written(s, Duration::from_secs(20)) {
+                        tokio::time::sleep(Duration::from_secs(25)).await;
+                    }
+                    if let Err(e) = make_seekable(&self.cfg.ffmpeg, s).await {
+                        tracing::debug!("[{}] small copy {}: {e}", job.camera, s.display());
+                    }
+                } else {
+                    tracing::info!(
+                        "[{}] no small copy of {}, uploading the full clip",
+                        job.camera,
+                        job.file
+                    );
+                }
+                s
+            } else {
+                None
+            };
+            let source = small.clone().unwrap_or_else(|| job.local.clone());
             let mut cmd = Command::new(&b.rclone);
-            cmd.arg("copyto").arg(&job.local).arg(&dest).args([
+            cmd.arg("copyto").arg(&source).arg(&dest).args([
                 "--retries",
                 "3",
                 "--low-level-retries",
@@ -762,7 +791,7 @@ impl Finisher {
             if !b.bandwidth_limit.trim().is_empty() {
                 cmd.arg("--bwlimit").arg(b.bandwidth_limit.trim());
             }
-            let size = std::fs::metadata(&job.local).map_or(0, |m| m.len());
+            let size = std::fs::metadata(&source).map_or(0, |m| m.len());
             let result = run_rclone(cmd, upload_limit(size)).await;
             self.queued.lock().unwrap().remove(&job.local);
             let mut st = self.status.lock().unwrap();
@@ -779,10 +808,23 @@ impl Finisher {
                     }
                     st.uploaded += 1;
                     st.last_upload = Some(camera::now());
-                    tracing::info!("[{}] backed up {}", job.camera, job.file);
-                    // rclone checks the upload's size and checksum before it
-                    // reports success, so the Pi's copy is no longer needed.
-                    if b.delete_after_backup {
+                    tracing::info!(
+                        "[{}] backed up {}{}",
+                        job.camera,
+                        job.file,
+                        if small.is_some() {
+                            format!(" (small copy, {} MB)", size / 1_000_000)
+                        } else {
+                            String::new()
+                        }
+                    );
+                    if let Some(s) = &small {
+                        // The cloud has only the small copy, so the full clip
+                        // stays on the Pi until keep_days.
+                        let _ = std::fs::remove_file(s);
+                    } else if b.delete_after_backup {
+                        // rclone checks the upload's size and checksum before
+                        // it reports success, so the Pi's copy is no longer needed.
                         match delete_clip(&job.local, "backup") {
                             Ok(()) => tracing::info!(
                                 "[{}] removed {} from the Pi after backup",
@@ -894,6 +936,39 @@ pub fn backup_counts(
     (saved, waiting)
 }
 
+/// The small copy of a full clip: the file with the same name in the day's
+/// `small` folder, or else the one that started closest to it (within a
+/// minute), since the two recordings may start a second or two apart.
+pub fn small_copy_for(clip: &Path, segment_seconds: u32) -> Option<PathBuf> {
+    let dir = camera::small_dir(clip.parent()?);
+    let name = clip.file_name()?;
+    let same = dir.join(name);
+    if same.is_file() {
+        return Some(same);
+    }
+    let start = segment_start(name.to_str()?)?;
+    let near = ChronoDuration::seconds(60.min(segment_seconds as i64 / 2));
+    std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().into_string().ok()?;
+            let t = segment_start(&n)?;
+            let gap = (t - start).abs();
+            (gap <= near).then_some((gap, e.path()))
+        })
+        .min_by_key(|(gap, _)| *gap)
+        .map(|(_, p)| p)
+}
+
+fn recently_written(path: &Path, within: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age < within)
+}
+
 /// Pause before trying a clip again after `failures` failed uploads in a
 /// row: 10 minutes, then 20, 40, and at most 2 hours.
 fn retry_pause(failures: u32) -> Duration {
@@ -986,6 +1061,30 @@ fn closed_clips(folder: &Path) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn small_copy_is_found_by_name_or_nearest_start() {
+        let root = std::env::temp_dir().join(format!("lsc-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let day = root.join("c1").join("2026-12-31");
+        let small = day.join("small");
+        std::fs::create_dir_all(&small).unwrap();
+        for n in ["2026-12-31_18-00-00.mp4", "2026-12-31_18-05-02.mp4"] {
+            std::fs::write(small.join(n), b"x").unwrap();
+        }
+        let found =
+            |n: &str| small_copy_for(&day.join(n), 300).map(|p| p.file_name().unwrap().to_owned());
+        assert_eq!(
+            found("2026-12-31_18-00-00.mp4").unwrap(),
+            "2026-12-31_18-00-00.mp4"
+        );
+        assert_eq!(
+            found("2026-12-31_18-04-58.mp4").unwrap(),
+            "2026-12-31_18-05-02.mp4"
+        );
+        assert_eq!(found("2026-12-31_18-20-00.mp4"), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn unsaved_counts_only_clips_backup_wants() {

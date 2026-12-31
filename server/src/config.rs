@@ -63,6 +63,10 @@ pub struct CameraConfig {
     /// Optional low-resolution sub-stream for motion detection.
     #[serde(default)]
     pub motion_url: Option<String>,
+    /// Optional low-quality stream recorded beside the main one and uploaded
+    /// by backup instead of the full clip, to use less data.
+    #[serde(default)]
+    pub backup_url: Option<String>,
     /// Start recording when the app starts.
     #[serde(default = "yes")]
     pub autostart: bool,
@@ -521,6 +525,9 @@ impl Config {
             if let Some(u) = &c.motion_url {
                 c.motion_url = Some(expand(u, lookup)?);
             }
+            if let Some(u) = &c.backup_url {
+                c.backup_url = Some(expand(u, lookup)?);
+            }
         }
         if let Some(t) = &mut self.alerts.telegram {
             t.bot_token = expand(&t.bot_token, lookup)?;
@@ -541,10 +548,11 @@ impl Config {
         use std::os::unix::fs::PermissionsExt;
         let readable = std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o004 != 0);
         let plain = |u: &str| has_password(u) && !u.contains("${");
-        let any = self
-            .cameras
-            .iter()
-            .any(|c| plain(&c.url) || c.motion_url.as_deref().is_some_and(plain));
+        let any = self.cameras.iter().any(|c| {
+            plain(&c.url)
+                || c.motion_url.as_deref().is_some_and(plain)
+                || c.backup_url.as_deref().is_some_and(plain)
+        });
         if readable && any {
             tracing::warn!(
                 "{} has a camera password in it and any user on this machine can read it. \

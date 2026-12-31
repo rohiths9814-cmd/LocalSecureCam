@@ -178,6 +178,7 @@ impl Camera {
         if let Some(h) = self.host() {
             c.url = crate::finder::with_host(&c.url, &h);
             c.motion_url = c.motion_url.map(|u| crate::finder::with_host(&u, &h));
+            c.backup_url = c.backup_url.map(|u| crate::finder::with_host(&u, &h));
         }
         c
     }
@@ -679,6 +680,156 @@ pub async fn run_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
                 tracing::info!("[{id}] recording stopped");
                 terminate(&mut child).await;
             }
+        }
+    }
+}
+
+// ===================== small copies for backup =====================
+
+/// Where a day's small copies go: a `small` folder inside the day folder.
+pub fn small_dir(day_dir: &Path) -> PathBuf {
+    day_dir.join("small")
+}
+
+fn small_command(cfg: &Config, url: &str, audio: bool, out_dir: &Path) -> Command {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(input_args(url));
+    args.extend(
+        [
+            "-fflags",
+            "+genpts",
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
+        .map(String::from),
+    );
+    args.extend(["-i".into(), url.to_string()]);
+    args.extend(stream_args(audio));
+    args.extend(
+        [
+            "-f",
+            "segment",
+            "-segment_format_options",
+            "movflags=+frag_keyframe+empty_moov+default_base_moof",
+            // Cut at the same clock times as the full clips, so each small
+            // copy has the same name as its full clip.
+            "-segment_atclocktime",
+            "1",
+            "-reset_timestamps",
+            "1",
+            "-strftime",
+            "1",
+        ]
+        .map(String::from),
+    );
+    args.extend([
+        "-segment_time".into(),
+        cfg.recording.segment_seconds.to_string(),
+    ]);
+    args.push(
+        out_dir
+            .join("%Y-%m-%d_%H-%M-%S.mp4")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let mut cmd = Command::new(&cfg.ffmpeg);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+/// Records the camera's `backup_url` stream into the day's `small` folder
+/// while the camera records, for backup to upload instead of the full clip.
+pub async fn run_small_recorder(cfg: Arc<Config>, cam: Arc<Camera>) {
+    if cam.cfg.backup_url.is_none() || !cfg.backup.enabled || !cam.cfg.backup {
+        return;
+    }
+    let id = cam.id().to_string();
+    let mut rx = cam.wanted.subscribe();
+    let stall = Duration::from_secs(cfg.recording.stall_timeout_seconds);
+    let reconnect = Duration::from_secs(cfg.recording.reconnect_delay_seconds.max(5));
+    // Only record while backup copies clips (a minute early, so the first
+    // clip of the night has its small copy too).
+    let hours = crate::config::Hours::parse(&cfg.backup.hours);
+    let in_hours = move || {
+        hours.is_none_or(|h| {
+            let t = Local::now().naive_local();
+            h.contains(t.time()) || h.contains((t + ChronoDuration::minutes(1)).time())
+        })
+    };
+    loop {
+        if !wait_until_wanted(&mut rx).await {
+            return;
+        }
+        if !storage_ready(&cfg) || !in_hours() {
+            sleep_unless_stopped(Duration::from_secs(30), &mut rx).await;
+            continue;
+        }
+        let day = Local::now().date_naive();
+        let out_dir = small_dir(&crate::library::date_dir(&cfg.recordings_dir, &id, day));
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            tracing::error!("[{id}] can't create {}: {e}", out_dir.display());
+            sleep_unless_stopped(Duration::from_secs(30), &mut rx).await;
+            continue;
+        }
+        let url = cam.current_cfg().backup_url.unwrap_or_default();
+        let mut child = match small_command(&cfg, &url, cam.audio(), &out_dir).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("[{id}] can't start the small copy: {e}");
+                sleep_unless_stopped(reconnect, &mut rx).await;
+                continue;
+            }
+        };
+        tracing::info!("[{id}] small copy for backup from {}", redact(&url));
+        let hb = Heartbeat::new();
+        {
+            let hb1 = hb.clone();
+            let mut frames = FrameCount::default();
+            read_lines(child.stdout.take().unwrap(), move |line| {
+                if frames.grew(line) {
+                    hb1.beat();
+                }
+            });
+            let id2 = id.clone();
+            read_lines(child.stderr.take().unwrap(), move |line| {
+                tracing::warn!("[{id2}] small copy ffmpeg: {}", redact_line(line));
+            });
+        }
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let stopped = loop {
+            tokio::select! {
+                _ = child.wait() => break false,
+                r = rx.changed() => if r.is_err() || !*rx.borrow() { break true },
+                _ = cam.restart.notified() => break false,
+                _ = tick.tick() => {
+                    if hb.silent_for() > stall || Local::now().date_naive() != day || !in_hours() {
+                        break false;
+                    }
+                }
+            }
+        };
+        terminate(&mut child).await;
+        if !stopped && Local::now().date_naive() == day && in_hours() {
+            tracing::warn!(
+                "[{id}] small copy stopped, restarting in {}s",
+                reconnect.as_secs()
+            );
+            sleep_unless_stopped(reconnect, &mut rx).await;
         }
     }
 }
