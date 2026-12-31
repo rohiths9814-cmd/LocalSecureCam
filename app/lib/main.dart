@@ -5,9 +5,11 @@ import 'push.dart';
 import 'screens/home.dart';
 import 'screens/login.dart';
 import 'theme.dart';
+import 'trust.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await Trust.load();
   await Push.init();
   runApp(const LocalSecureCamApp());
 }

@@ -5,7 +5,7 @@ A small recorder (NVR) for IP cameras, built to run on a Raspberry Pi. It record
 - **Live view** of each camera in the browser.
 - **Playback**: a 24-hour timeline per day, a clip list, download links, and auto-play of the next clip.
 - **Motion detection**: motion events are saved next to the recordings, marked on the timeline and clip list, with a "motion only" filter.
-- **Login**: a password-protected dashboard, with lockout after repeated wrong passwords.
+- **Login**: a password-protected dashboard over HTTPS, with lockout after repeated wrong passwords.
 - **Phone alerts** through Telegram or ntfy, with a picture: motion (optionally only at night), a camera going offline and coming back, and the drive missing or nearly full.
 - **Health**: a panel showing when each camera last wrote video, today's clips and size, restarts and the last error, plus a `/health` check for uptime monitors.
 - **Thumbnails**: a small picture for each clip in the list, and a preview when you move the mouse along the timeline.
@@ -42,11 +42,31 @@ cd LocalSecureCam
 ./scripts/install.sh
 ```
 
-The script installs ffmpeg and Rust, builds the server, copies the example settings to `/etc/localsecurecam/config.toml` and opens them in nano for your camera addresses, asks you to choose the dashboard password, checks the settings and starts the service as your user. The first build takes 15 to 30 minutes on a Pi. At the end it prints the dashboard address.
+The script installs ffmpeg and Rust, builds the server, copies the example settings to `/etc/localsecurecam/config.toml` and opens them in nano for your camera addresses, asks you to choose the dashboard password, makes a user for the recorder, checks the settings and starts the service. The first build takes 15 to 30 minutes on a Pi. At the end it prints the dashboard address and the security code for the phone app.
 
 After you change the settings (`/etc/localsecurecam/config.toml` or `/etc/localsecurecam/env`), run `./scripts/restart.sh`. It checks the settings, sets up the service if it isn't there yet and restarts it, without rebuilding. If the settings have a mistake it shows the line and leaves the running service alone.
 
 To update the program itself, run `git pull` and then `./scripts/install.sh` again. It keeps your settings and password, rebuilds and restarts the service.
+
+### Updating from a version before HTTPS
+
+Older versions served plain HTTP and ran as your own user. The first `install.sh` after the update changes both. Do it when you have your phone and laptop at hand, because **the old phone app can't connect once the Pi is updated**:
+
+1. Build the new app on your laptop first (see `app/README.md`), but don't install it yet: it can't connect to the old version.
+2. On the Pi: `git pull`, then `./scripts/install.sh`. Recording stops for a moment. The clips, sign-ins, phones, Firebase key and backup sign-in move to the recorder's own user. Note the security code it prints.
+3. Install the new app over the old one, sign in, and check that the code is the same. Until then, app alerts still come, with the small picture.
+4. Change the dashboard password (see "Passwords and tokens"), since the old one has gone over the network unencrypted. This also cuts off any phone that isn't yours any more.
+
+To go back to how it was, run `./scripts/install.sh --as-me`, which hands everything back to your user. Do that before switching to a version older than this one. If only the app is the problem, `https = false` at the top of `config.toml` and `./scripts/restart.sh` turn encryption off, and the old app works again. Take the line out once the new app is on your phone.
+
+### Who can read what
+
+The service runs as `localsecurecam`, a user that nothing else on the Pi uses and nobody can log in as. Clips, settings, camera passwords, the Firebase key and the backup sign-in can be read only by it and by root. So another program on the Pi, such as a website running as `pi`, can't get at them if someone breaks into it.
+
+- To look at the clips yourself, use `sudo`: `sudo ls /mnt/cctv/recordings`.
+- If your own user can use `sudo` without a password (common on Raspberry Pi OS), a program running as that user can too, and gets past all of this. Add `NoNewPrivileges=true` under `[Service]` in that program's service, or give it a user of its own.
+- ffmpeg gets the camera address on its command line, so a camera password in it still shows in `ps` to every user on the Pi.
+- `install.sh` keeps the recorder running as you, and says why, if the drive is FAT, exFAT or NTFS (they don't remember who owns a file) or if a path in the settings is inside a home folder.
 
 ### The recording drive
 
@@ -108,18 +128,31 @@ If you'd rather do it by hand:
    LSC_PASSWORD_HASH='$argon2id$v=19$...'
    ```
 
-   Then `sudo chown root:pi /etc/localsecurecam/env && sudo chmod 640 /etc/localsecurecam/env`, so only root and the service can read it. (You can put it in `config.toml` as `password_hash` instead.) If no password is set, the server makes a temporary one at each start and prints it in the log.
+   Then `sudo chown root:localsecurecam /etc/localsecurecam/* && sudo chmod 640 /etc/localsecurecam/*` (after step 5 has made the user), so only root and the service can read them. (You can put it in `config.toml` as `password_hash` instead.) If no password is set, the server makes a temporary one at each start and prints it in the log.
 
-5. Run it as a service. The service file runs as the `pi` user; newer Raspberry Pi OS images let you pick another name, so change `User=` and `Group=` to yours if needed:
+5. Run it as a service, with a user of its own:
 
    ```
+   sudo useradd --system --user-group --home-dir /var/lib/localsecurecam --no-create-home --shell /usr/sbin/nologin localsecurecam
+   sudo mkdir -p /mnt/cctv/recordings
+   sudo chown -R localsecurecam:localsecurecam /mnt/cctv/recordings
    sudo cp ../systemd/localsecurecam.service /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now localsecurecam
    journalctl -u localsecurecam -f
    ```
 
-6. Open `http://<pi-address>:8080` and sign in as `admin`.
+6. Open `https://<pi-address>:8080` and sign in as `admin`. The browser warns about the certificate; see the next section.
+
+## HTTPS and the security code
+
+Everything between the Pi and your phone or browser is encrypted: the password, the sign-in and the video. The Pi makes its own certificate the first time it starts and keeps it in `https.pem` in the state folder.
+
+- **Phone app:** at the first sign-in it shows a security code, like `3F2A 91C3 0B7E D4A1 55C0`, before it sends your password. Compare it with the code `install.sh` printed, or run `sudo localsecurecam security-code` on the Pi. After that the app only talks to that certificate, and tells you if it ever changes.
+- **Browser:** it warns that the connection isn't private, because no authority vouches for a certificate the Pi made itself. It is encrypted. Choose **Advanced** and go on. To be sure it's your Pi, open the certificate's details: its SHA-256 fingerprint starts with the security code.
+- An address typed with `http://` is sent on to `https://`. Nothing is served without encryption.
+- To make a new certificate, run `sudo rm /var/lib/localsecurecam/https.pem` and then `./scripts/restart.sh`. Every phone then asks to check the new code.
+- Behind a reverse proxy with its own certificate, set `https = false` at the top of the config and `secure_cookies = true` under `[auth]`.
 
 ## Passwords and tokens
 
@@ -138,7 +171,9 @@ url = "rtsp://admin:${CAMERA1_PASSWORD}@192.168.31.196:554/"
 
 If a variable is missing, the app refuses to start and names it. Passwords are hidden in logs and on the health panel. The app warns at start-up if a password is written straight into a config file that every user on the Pi can read.
 
-Logins last `session_days` (7 by default) and survive restarts: sessions are kept in `sessions.json` in the state folder, saved as hashes of their tokens and readable only by the service user. Changing the username or password signs everyone out.
+Logins last `session_days` (7 by default) and survive restarts: sessions are kept in `sessions.json` in the state folder, saved as hashes of their tokens and readable only by the service user. Changing the username or password signs everyone out, and stops app alerts to every phone until someone signs in on it again. So if you lose a phone, change the password: make a new hash with `localsecurecam hash-password`, put it in `/etc/localsecurecam/env` as `LSC_PASSWORD_HASH='...'`, and run `./scripts/restart.sh`.
+
+After `max_failed_logins` wrong passwords (5), an address is locked out for `lockout_minutes` (15). Guesses sent at the same time count too.
 
 When you run `check-config` or `test-alert` by hand, load the env file first: `sudo bash -c 'set -a; . /etc/localsecurecam/env; localsecurecam check-config --config /etc/localsecurecam/config.toml'`.
 
@@ -237,17 +272,17 @@ The phone app can get alerts itself, with the picture, through your own free Fir
 
 1. Go to console.firebase.google.com and create a project (Analytics not needed).
 2. **Add app > Android**, package name `com.lomivara.localsecurecam`. Download `google-services.json` and put it in `app/android/app/`, then build the app again. (It's in `.gitignore`.)
-3. **Project settings > Service accounts > Generate new private key**. Copy the file to the Pi and install it: `sudo install -m 640 -o root -g pi firebase-key.json /etc/localsecurecam/firebase.json`, then delete the copy. This key can send messages to your app, so keep it private.
+3. **Project settings > Service accounts > Generate new private key**. Copy the file to the Pi and install it: `sudo install -m 640 -o root -g localsecurecam firebase-key.json /etc/localsecurecam/firebase.json`, then delete the copy. This key can send messages to your app, so keep it private.
 4. In the config add `[alerts.fcm]` with `service_account = "/etc/localsecurecam/firebase.json"`, set `[alerts] enabled = true`, and run `./scripts/restart.sh`.
 5. Open the app, go to **Alerts** and allow notifications. The tab says when alerts will come to this phone. **Send test alert** on the dashboard checks the whole path.
 
-A phone that signs out stops getting alerts. A build without `google-services.json` works as before, just without app alerts.
+A phone that signs out stops getting alerts, and so does every phone when the password changes, until someone signs in on it again. A build without `google-services.json` works as before, just without app alerts.
 
 ## Health monitoring
 
 The dashboard's **Health** panel shows, for each camera: its state, when it last wrote video, today's clip count and size, how many times ffmpeg had to be restarted, and the last error. It also shows drive space and alert status.
 
-`GET /health` (no login) answers **200** when everything is fine and **503** when a camera can't record, has stopped writing video, or the drive is missing or nearly full. Point Uptime Kuma or a similar monitor at it. `GET /api/health` (login required) gives the full details.
+`GET /health` (no login) answers **200** when everything is fine and **503** when a camera can't record, has stopped writing video, or the drive is missing or nearly full. Point Uptime Kuma or a similar monitor at the `https://` address, and tell it to accept the Pi's own certificate. `GET /api/health` (login required) gives the full details.
 
 ### When a camera's address changes
 
@@ -285,16 +320,19 @@ Turn sound on or off for each camera with the **Sound** button on the dashboard,
 
 Clips can be copied as they finish to Google Drive (or anything [rclone](https://rclone.org) supports), so footage survives the Pi or the pendrive being stolen.
 
-1. Install rclone and set up the remote **as the `pi` user** (the service runs as `pi`):
+1. Install rclone and set up the remote **as the recorder's user**, whose rclone settings are kept in the state folder:
 
    ```
    sudo apt install -y rclone
-   rclone config
+   sudo install -d -m 700 -o localsecurecam -g localsecurecam /var/lib/localsecurecam/rclone
+   sudo -u localsecurecam rclone --config /var/lib/localsecurecam/rclone/rclone.conf config
    ```
+
+   If you had set it up as your own user before, `install.sh` copies that over once. The old copy in `~/.config/rclone` still works for anything running as you, so remove it there once backups go through: `rclone config delete gdrive`.
 
    Choose `n` (new remote), name it `gdrive`, storage `drive`, leave client id and secret empty, and pick scope `drive.file` (rclone can then see only the files it makes). The Pi has no browser, so answer `n` to "Use web browser" and run the `rclone authorize "drive" ...` line it shows on a computer that has rclone and a browser, then paste the result back.
 
-2. Check it works: `rclone mkdir gdrive:LocalSecureCam && rclone lsd gdrive:`
+2. Check it works: `sudo -u localsecurecam rclone --config /var/lib/localsecurecam/rclone/rclone.conf lsd gdrive:`
 
    Once it's on, each clip in the dashboard and the phone app shows **Backed up**, **Uploading soon** or **Upload failed**, and the phone app can list only the backed-up clips.
 
@@ -331,7 +369,7 @@ backup_url = "rtsp://192.168.31.196:554/live/ch00_1"   # V380: ch00_0 is full, c
 - If a small copy is missing (the second stream was down), the full clip is uploaded instead and the log says so.
 - See what your camera offers with `ffprobe -v error -rtsp_transport tcp -show_entries stream=codec_name,width,height -of compact "rtsp://CAMERA/live/ch00_1"`. The log shows each upload's size, like `backed up ... (small copy, 9 MB)`.
 
-If the Health panel shows `rateLimitExceeded`, Google is limiting rclone's shared app. Make your own free client ID ([rclone's guide](https://rclone.org/drive/#making-your-own-client-id)), then `rclone config`, edit `gdrive`, and enter the client id and secret.
+If the Health panel shows `rateLimitExceeded`, Google is limiting rclone's shared app. Make your own free client ID ([rclone's guide](https://rclone.org/drive/#making-your-own-client-id)), then run the `rclone ... config` command from step 1, edit `gdrive`, and enter the client id and secret.
 
 Uploads run one at a time. rclone gives up on a connection that goes quiet for 2 minutes, and a clip's upload is stopped after 15 minutes plus a minute per 12 MB (at most an hour). A failed clip is tried again after 10 minutes, then 20, 40 and so on up to 2 hours, so it can't hold up the others, and the last error, with rclone's own reason, shows on the Health panel. Clips from earlier days that never went up are tried again every 10 minutes, oldest first. Once a day, backups older than `remote_keep_days` are deleted from the remote. Clips are copied as they are, so anyone with access to that Google account can watch them.
 
@@ -370,7 +408,7 @@ In `/etc/fstab`, remove any old line for the pendrive (or `/mnt/cctv`) and add:
 /dev/mapper/cctv  /mnt/cctv  ext4  defaults,noatime,nofail  0  2
 ```
 
-Then reboot, check `lsblk` shows `cctv` mounted on `/mnt/cctv`, make the folder (`sudo mkdir -p /mnt/cctv/recordings && sudo chown pi:pi /mnt/cctv/recordings`), and set `require_encryption = true` so the app refuses to record onto a drive that isn't encrypted. `localsecurecam check-config` and the Health panel show whether the drive is encrypted.
+Then reboot, check `lsblk` shows `cctv` mounted on `/mnt/cctv`, make the folder (`sudo mkdir -p /mnt/cctv/recordings && sudo chown localsecurecam: /mnt/cctv/recordings`), and set `require_encryption = true` so the app refuses to record onto a drive that isn't encrypted. `localsecurecam check-config` and the Health panel show whether the drive is encrypted.
 
 What it protects, honestly: with the key file on the SD card, someone who takes the **pendrive alone** can't watch anything, but someone who takes the **whole Pi** can. To protect against that too, leave out the key file and the `/etc/crypttab` line (and add `noauto` to the options in the fstab line) and unlock by hand after each reboot (`sudo cryptsetup open /dev/sda1 cctv && sudo mount /mnt/cctv`); nothing records until you do. Keep the passphrase safe: without it and the key file, the footage can't be recovered.
 
@@ -383,7 +421,7 @@ What it protects, honestly: with the key file on the SD card, someone who takes 
 - **Motion sensitivity**: `motion.threshold` (0 to 1, default 0.02). Lower catches smaller movement and more false alarms (trees, rain, night noise). If the camera has a low-resolution sub-stream, set `motion_url` for that camera to make detection much cheaper.
 - **Live view** uses hls.js from the jsDelivr CDN for Chrome and Firefox (Safari plays HLS natively), so the viewing device needs internet access for live view. Recordings play without it.
 - **H.265 cameras**: recordings are saved as-is. Chrome and Firefox usually can't play H.265, so set the camera to H.264 if you want playback and live view in the browser.
-- **Behind a reverse proxy with HTTPS**: set `auth.secure_cookies = true`. The login lockout counts by client IP, which will be the proxy's address.
+- **Behind a reverse proxy with HTTPS**: set `https = false` and `auth.secure_cookies = true`. The login lockout counts by client IP, which will be the proxy's address.
 - **ffmpeg version**: motion detection needs ffmpeg 4.1 or newer (Raspberry Pi OS Bullseye and later are fine).
 - **Per-camera settings**: `keep_days`, `motion`, `motion_threshold`, `motion_alerts`, `autostart`, `record_hours`, `audio`, `backup`, `person_rotate` and `enabled` can be set on each `[[cameras]]` block. See `config.example.toml`.
 - **Adding a camera**: add a `[[cameras]]` block and run `./scripts/restart.sh`. No rebuild is needed.

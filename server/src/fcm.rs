@@ -231,9 +231,20 @@ struct Phone {
     added: chrono::NaiveDateTime,
 }
 
-/// The app's push tokens, saved in the state folder.
+/// What push_tokens.json holds. `key` changes when the password does.
+#[derive(Serialize, Deserialize)]
+struct SavedPhones {
+    key: String,
+    phones: Vec<Phone>,
+}
+
+/// The app's push tokens, saved in the state folder. They belong to the
+/// password they were registered with: after a password change, a phone only
+/// gets alerts again once someone signs in on it.
 pub struct Phones {
     path: PathBuf,
+    /// None when run from the command line, which changes nothing.
+    key: Option<String>,
     list: Mutex<Vec<Phone>>,
 }
 
@@ -245,15 +256,37 @@ pub fn valid_token(t: &str) -> bool {
 }
 
 impl Phones {
-    pub fn load(path: PathBuf) -> Phones {
-        let list = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<Phone>>(&s).ok())
-            .unwrap_or_default();
-        Phones {
+    /// `key` is [`crate::auth::Auth::password_key`]; None takes the list as it is.
+    pub fn load(path: PathBuf, key: Option<&str>) -> Phones {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let saved = serde_json::from_str::<SavedPhones>(&text).ok();
+        // Older files are just the list, with no key: keep those phones.
+        let old = || serde_json::from_str::<Vec<Phone>>(&text).ok();
+        let (list, changed) = match (saved, key) {
+            (Some(s), Some(k)) if s.key != k => {
+                if !s.phones.is_empty() {
+                    tracing::info!(
+                        "the password changed, so {} phone(s) get no app alerts until they sign in again",
+                        s.phones.len()
+                    );
+                }
+                (Vec::new(), true)
+            }
+            (Some(s), _) => (s.phones, false),
+            (None, _) => match old() {
+                Some(l) => (l, true),
+                None => (Vec::new(), false),
+            },
+        };
+        let p = Phones {
             path,
+            key: key.map(String::from),
             list: Mutex::new(list),
+        };
+        if changed && let Err(e) = p.save(&p.list.lock().unwrap()) {
+            tracing::warn!("couldn't save the list of phones: {e}");
         }
+        p
     }
 
     pub fn tokens(&self) -> Vec<String> {
@@ -293,7 +326,14 @@ impl Phones {
     }
 
     fn save(&self, list: &[Phone]) -> std::io::Result<()> {
-        crate::auth::write_private(&self.path, serde_json::to_string(list)?.as_bytes())
+        let Some(key) = &self.key else {
+            return Ok(());
+        };
+        let saved = SavedPhones {
+            key: key.clone(),
+            phones: list.to_vec(),
+        };
+        crate::auth::write_private(&self.path, serde_json::to_string(&saved)?.as_bytes())
     }
 }
 
@@ -420,12 +460,26 @@ pub mod tests {
         assert!(!valid_token("has space in it, which is not allowed here"));
         let dir = std::env::temp_dir().join(format!("lsc-phones-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = Phones::load(dir.join("push.json"));
+        let file = dir.join("push.json");
+        let count = |key| Phones::load(file.clone(), key).count();
+        // A file from an older version: its phones are kept.
+        std::fs::write(
+            &file,
+            r#"[{"token":"token-old-xxxxxxxxxxxxxxxx","user":"admin","added":"2026-12-14T19:06:39"}]"#,
+        )
+        .unwrap();
+        let p = Phones::load(file.clone(), Some("password one"));
+        assert_eq!(p.count(), 1);
         p.add("token-one-xxxxxxxxxxxxxxxx", "admin").unwrap();
         p.add("token-one-xxxxxxxxxxxxxxxx", "admin").unwrap();
-        assert_eq!(Phones::load(dir.join("push.json")).count(), 1);
-        assert!(p.remove("token-one-xxxxxxxxxxxxxxxx").unwrap());
-        assert_eq!(p.count(), 0);
+        assert_eq!(count(Some("password one")), 2);
+        assert!(p.remove("token-old-xxxxxxxxxxxxxxxx").unwrap());
+        // The command line looks, but changes nothing.
+        assert_eq!(count(None), 1);
+        assert_eq!(count(Some("password one")), 1);
+        // A new password cuts off every phone, for good.
+        assert_eq!(count(Some("password two")), 0);
+        assert_eq!(count(Some("password one")), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

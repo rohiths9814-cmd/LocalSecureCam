@@ -5,15 +5,23 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=pi
-Group=pi
+# The recorder has a user of its own, made by install.sh, so nothing else on
+# the Pi can read the clips, the camera passwords or the keys.
+User=localsecurecam
+Group=localsecurecam
 
 ExecStart=/usr/local/bin/localsecurecam --config /etc/localsecurecam/config.toml
 # Optional: LSC_PASSWORD_HASH, camera passwords and alert tokens used as ${NAME}
-# in config.toml, and LSC_LOG. Keep this file chmod 640 or 600.
+# in config.toml, and LSC_LOG. Only root and the recorder's group may read it.
 EnvironmentFile=-/etc/localsecurecam/env
-# Keeps small app state (armed/disarmed) in /var/lib/localsecurecam.
+# Where backup's Google Drive (or other) sign-in is kept.
+Environment=RCLONE_CONFIG=/var/lib/localsecurecam/rclone/rclone.conf
+# Keeps small app state (armed/disarmed, sign-ins, the HTTPS key) in
+# /var/lib/localsecurecam.
 StateDirectory=localsecurecam
+StateDirectoryMode=0700
+# New clips can't be read by other users.
+UMask=0027
 
 Restart=always
 RestartSec=5
@@ -26,7 +34,13 @@ StandardError=journal
 # Hardening
 NoNewPrivileges=true
 ProtectSystem=full
+ProtectHome=true
 PrivateTmp=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

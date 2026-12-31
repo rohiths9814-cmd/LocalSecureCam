@@ -67,14 +67,26 @@ class _VideoViewState extends State<VideoView> {
   // Called from initState and didUpdateWidget, which both rebuild afterwards.
   Future<void> _open() async {
     final old = _c;
+    _c = null;
+    _error = null;
+    final opening = widget.uri;
+    await old?.dispose();
+    final Uri uri;
+    try {
+      uri = await widget.api.playable(opening);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = "The video couldn't be opened on this phone.");
+      }
+      return;
+    }
+    // Another clip was picked, or the screen closed, in the meantime.
+    if (!mounted || widget.uri != opening) return;
     final c = VideoPlayerController.networkUrl(
-      widget.uri,
-      httpHeaders: widget.api.mediaHeaders,
+      uri,
       formatHint: widget.live ? VideoFormat.hls : null,
     );
     _c = c;
-    _error = null;
-    await old?.dispose();
     try {
       await c.initialize();
       c.addListener(() {

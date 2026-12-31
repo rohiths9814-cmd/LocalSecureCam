@@ -167,6 +167,12 @@ impl Auth {
         self.cfg.secure_cookies
     }
 
+    /// Changes when the username or password does. Whatever belongs to a
+    /// sign-in, like the phones that get alerts, is kept with this key.
+    pub fn password_key(&self) -> &str {
+        &self.store_key
+    }
+
     pub fn session_max_age(&self) -> Duration {
         Duration::from_secs(self.cfg.session_days.max(1) as u64 * 86_400)
     }
@@ -229,15 +235,22 @@ impl Auth {
         Duration::from_secs(self.cfg.lockout_minutes.max(1) as u64 * 60)
     }
 
-    pub fn is_locked(&self, ip: IpAddr) -> bool {
+    #[cfg(test)]
+    fn is_locked(&self, ip: IpAddr) -> bool {
         let f = self.failures.lock().unwrap();
         f.get(&ip)
             .and_then(|x| x.locked_until)
             .is_some_and(|t| t > Instant::now())
     }
 
-    /// Records a failed login. Returns true if the address is now locked out.
-    pub fn login_failed(&self, ip: IpAddr) -> bool {
+    /// Starts a login attempt. False means this address is locked out, or
+    /// already has as many guesses being checked as it's allowed.
+    ///
+    /// The attempt counts as a failure from here on, until
+    /// [`Auth::login_succeeded`] clears it. Counting only after the password
+    /// check would let an address send hundreds of guesses at once and have
+    /// every one checked before the first failure is noted.
+    pub fn begin_login(&self, ip: IpAddr) -> bool {
         let lockout = self.lockout();
         let now = Instant::now();
         let mut map = self.failures.lock().unwrap();
@@ -251,25 +264,45 @@ impl Auth {
             first: now,
             locked_until: None,
         });
-        if now.duration_since(f.first) > lockout && f.locked_until.is_none_or(|t| t <= now) {
+        if f.locked_until.is_some_and(|t| t > now) {
+            return false;
+        }
+        if now.duration_since(f.first) > lockout {
             *f = Failures {
                 count: 0,
                 first: now,
                 locked_until: None,
             };
         }
-        f.count += 1;
         if f.count >= self.cfg.max_failed_logins.max(1) {
+            return false;
+        }
+        f.count += 1;
+        true
+    }
+
+    /// Notes that an attempt [`Auth::begin_login`] let through had the wrong
+    /// password. Returns true if the address is now locked out.
+    pub fn login_failed(&self, ip: IpAddr) -> bool {
+        let lockout = self.lockout();
+        let now = Instant::now();
+        let mut map = self.failures.lock().unwrap();
+        // Gone if another attempt from this address got in meanwhile.
+        let Some(f) = map.get_mut(&ip) else {
+            return false;
+        };
+        if f.count < self.cfg.max_failed_logins.max(1) {
+            return false;
+        }
+        if f.locked_until.is_none_or(|t| t <= now) {
             f.locked_until = Some(now + lockout);
             tracing::warn!(
                 "login: {ip} locked out for {} minutes after {} failed attempts",
                 lockout.as_secs() / 60,
                 f.count
             );
-            true
-        } else {
-            false
         }
+        true
     }
 
     pub fn login_succeeded(&self, ip: IpAddr) {
@@ -286,7 +319,6 @@ fn temporary_password(username: &str) -> String {
     hash_password(&pw).expect("hashing password")
 }
 
-/// Constant-time comparison for tokens.
 /// Writes a file only its owner can read, replacing it in one step.
 pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -306,6 +338,7 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Constant-time comparison for tokens.
 pub fn tokens_match(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
@@ -335,11 +368,39 @@ mod tests {
     fn locks_out_after_failures() {
         let a = auth();
         let ip: IpAddr = "192.168.1.50".parse().unwrap();
-        assert!(!a.login_failed(ip));
-        assert!(!a.login_failed(ip));
-        assert!(a.login_failed(ip));
+        for last in [false, false, true] {
+            assert!(a.begin_login(ip));
+            assert_eq!(a.login_failed(ip), last);
+        }
         assert!(a.is_locked(ip));
-        assert!(!a.is_locked("192.168.1.51".parse().unwrap()));
+        assert!(!a.begin_login(ip));
+        let other = "192.168.1.51".parse().unwrap();
+        assert!(!a.is_locked(other) && a.begin_login(other));
+    }
+
+    #[test]
+    fn many_guesses_at_once_count_too() {
+        let a = auth();
+        let ip: IpAddr = "192.168.1.50".parse().unwrap();
+        // Sent together, before any of them has been checked.
+        let let_through = (0..60).filter(|_| a.begin_login(ip)).count();
+        assert_eq!(let_through, 3);
+        for _ in 0..let_through {
+            a.login_failed(ip);
+        }
+        assert!(a.is_locked(ip) && !a.begin_login(ip));
+    }
+
+    #[test]
+    fn a_right_password_clears_the_count() {
+        let a = auth();
+        let ip: IpAddr = "192.168.1.50".parse().unwrap();
+        for _ in 0..10 {
+            assert!(a.begin_login(ip));
+            assert!(!a.login_failed(ip));
+            assert!(a.begin_login(ip));
+            a.login_succeeded(ip);
+        }
     }
 
     #[test]

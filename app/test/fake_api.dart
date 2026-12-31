@@ -81,7 +81,7 @@ String _at(int h, int m) =>
 
 class FakeApi implements Api {
   @override
-  String get baseUrl => 'http://192.168.31.83:8080';
+  String get baseUrl => 'https://192.168.31.83:8080';
   @override
   Map<String, String> get mediaHeaders => const {};
   @override

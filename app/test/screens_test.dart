@@ -103,4 +103,39 @@ void main() {
     expect(find.text('Sign in'), findsWidgets);
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets('the security code is shown once, and louder if it changed',
+      (tester) async {
+    tester.view.physicalSize = const Size(1080, 2340);
+    tester.view.devicePixelRatio = 2.75;
+    addTearDown(tester.view.reset);
+    bool? answer;
+    Future<void> open({required bool changed}) async {
+      await tester.pumpWidget(app(Builder(
+        builder: (context) => TextButton(
+          onPressed: () async => answer = await showDialog<bool>(
+            context: context,
+            builder: (_) => SecurityCodeDialog(
+                code: '3F2A 91C3 0B7E D4A1 55C0', changed: changed),
+          ),
+          child: const Text('open'),
+        ),
+      )));
+      await tester.tap(find.text('open'));
+      await settle(tester);
+    }
+
+    await open(changed: false);
+    expect(find.text('3F2A 91C3 0B7E D4A1 55C0'), findsOneWidget);
+    expect(find.text('Check the security code'), findsOneWidget);
+    await tester.tap(find.text('It matches'));
+    await settle(tester);
+    expect(answer, isTrue);
+
+    await open(changed: true);
+    expect(find.text('The security code has changed'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await settle(tester);
+    expect(answer, isFalse);
+  });
 }

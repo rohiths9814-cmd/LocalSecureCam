@@ -178,7 +178,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
 }
 
 fn session_cookie(app: &App, token: &str, max_age_secs: u64) -> HeaderValue {
-    let secure = if app.auth.secure_cookies() {
+    let secure = if app.cfg.https || app.auth.secure_cookies() {
         "; Secure"
     } else {
         ""
@@ -242,7 +242,7 @@ struct LoginForm {
 /// Checks a username and password, with the same lockout for the web page
 /// and the phone app. Err(true) means this address is locked out.
 async fn check_login(app: &Shared, ip: std::net::IpAddr, user: &str, pw: &str) -> Result<(), bool> {
-    if app.auth.is_locked(ip) {
+    if !app.auth.begin_login(ip) {
         return Err(true);
     }
     let ok = if user.len() > 128 || pw.len() > 1024 {

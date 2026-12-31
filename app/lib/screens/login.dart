@@ -1,8 +1,11 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../api.dart';
 import '../theme.dart';
+import '../trust.dart';
 import 'home.dart';
 
 class LoginScreen extends StatefulWidget {
@@ -46,6 +49,7 @@ class _LoginScreenState extends State<LoginScreen> {
       _error = null;
     });
     try {
+      if (!await _checkRecorder()) return;
       final api = await Api.login(_server.text, _user.text.trim(), _pass.text);
       if (!mounted) return;
       HapticFeedback.lightImpact();
@@ -53,13 +57,39 @@ class _LoginScreenState extends State<LoginScreen> {
         MaterialPageRoute(builder: (_) => HomeScreen(api: api)),
       );
     } catch (e) {
+      if (!mounted) return;
       HapticFeedback.heavyImpact();
-      setState(() => _error = e is ApiException
-          ? e.message
-          : "Couldn't reach the recorder. Check the address and that this phone is on the home Wi-Fi.");
+      setState(() => _error = switch (e) {
+            ApiException() => e.message,
+            HandshakeException() =>
+              "This recorder doesn't use an encrypted connection yet. Update it on the Pi, then try again.",
+            FormatException() =>
+              "That address doesn't look right. It should be like 192.168.31.83:8080.",
+            _ =>
+              "Couldn't reach the recorder. Check the address and that this phone is on the home Wi-Fi.",
+          });
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// Makes sure it's the right recorder before the password is sent. Asks
+  /// once, and again only if the recorder's certificate changes.
+  Future<bool> _checkRecorder() async {
+    final base = Uri.parse(Api.normalise(_server.text));
+    if (base.host.isEmpty) throw const FormatException();
+    final hash = await Trust.certificateOf(base);
+    if (hash == null || hash == Trust.pin) return true;
+    if (!mounted) return false;
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => SecurityCodeDialog(
+          code: Trust.code(hash), changed: Trust.pin != null),
+    );
+    if (ok != true) return false;
+    await Trust.accept(hash);
+    return true;
   }
 
   @override
@@ -226,6 +256,80 @@ class _LoginScreenState extends State<LoginScreen> {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Shows the recorder's security code, to compare with the one on the Pi.
+/// Pops true when it matches.
+class SecurityCodeDialog extends StatelessWidget {
+  const SecurityCodeDialog(
+      {super.key, required this.code, required this.changed});
+  final String code;
+
+  /// This phone knew the recorder by another code before.
+  final bool changed;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    return AlertDialog(
+      icon: Icon(
+        changed ? Icons.gpp_maybe_rounded : Icons.verified_user_rounded,
+        color: changed ? AppColors.red : AppColors.accent,
+      ),
+      title: Text(
+          changed ? 'The security code has changed' : 'Check the security code',
+          textAlign: TextAlign.center),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              changed
+                  ? "That's normal if you set up the recorder again. If you didn't, another device may be posing as it, so don't go on."
+                  : 'This makes sure the phone is talking to your recorder and nothing else. It only asks once.',
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 16),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
+              decoration: BoxDecoration(
+                color: AppColors.background,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Text(
+                code,
+                textAlign: TextAlign.center,
+                style: t.titleLarge
+                    ?.copyWith(fontFamily: 'monospace', letterSpacing: 1.2),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'The Pi shows its code at the end of install.sh. To see it again, run this on the Pi:',
+              textAlign: TextAlign.center,
+              style: t.bodySmall,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'sudo localsecurecam security-code',
+              textAlign: TextAlign.center,
+              style: t.bodySmall?.copyWith(
+                  fontFamily: 'monospace', fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel')),
+        FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('It matches')),
+      ],
     );
   }
 }

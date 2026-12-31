@@ -123,8 +123,9 @@ fn save_armed(cfg: &Config, armed: bool) -> std::io::Result<()> {
 
 impl Alerts {
     /// Starts the background sender when alerts are enabled. Must be called
-    /// inside the tokio runtime.
-    pub fn new(cfg: Arc<Config>) -> Arc<Alerts> {
+    /// inside the tokio runtime. `password_key` ties the phones that get app
+    /// alerts to the current password (see [`Phones::load`]).
+    pub fn new(cfg: Arc<Config>, password_key: Option<&str>) -> Arc<Alerts> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
@@ -168,7 +169,7 @@ impl Alerts {
             last_check: Mutex::new(HashMap::new()),
             fcm,
             presence: crate::presence::Presence::new(&cfg.home),
-            phones: Phones::load(cfg.state_dir().join("push_tokens.json")),
+            phones: Phones::load(cfg.state_dir().join("push_tokens.json"), password_key),
             summary: crate::summary::Summary::new(&cfg),
             tx,
             client,

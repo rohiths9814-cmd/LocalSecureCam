@@ -4,6 +4,7 @@
 //!   localsecurecam hash-password                 make a password hash for the config
 //!   localsecurecam check-config [--config PATH]  check the config and show what it does
 //!   localsecurecam test-alert [CAMERA] [--config PATH]  send a test alert
+//!   localsecurecam security-code [--config PATH] show the code the phone app asks about
 
 mod alerts;
 mod auth;
@@ -23,9 +24,11 @@ mod sightings;
 mod storage;
 mod summary;
 mod tamper;
+mod tls;
 mod web;
 mod zones;
 
+use axum::serve::ListenerExt;
 use camera::Camera;
 use config::Config;
 use std::net::SocketAddr;
@@ -40,6 +43,7 @@ fn usage() -> ! {
         "usage:\n  localsecurecam [--config PATH]\n  localsecurecam hash-password\n  \
          localsecurecam check-config [--config PATH]\n  \
          localsecurecam test-alert [CAMERA] [--config PATH]\n  \
+         localsecurecam security-code [--config PATH]\n  \
          localsecurecam find-people PHOTO.jpg [--rotate 90|180|270] [--model PATH]\n\n\
          The config path can also come from LSC_CONFIG (default {DEFAULT_CONFIG})."
     );
@@ -124,6 +128,7 @@ enum Cmd {
     Run,
     CheckConfig,
     TestAlert(Option<String>),
+    SecurityCode,
 }
 
 fn main() {
@@ -144,6 +149,7 @@ fn main() {
             }
             "check-config" => cmd = Cmd::CheckConfig,
             "test-alert" => cmd = Cmd::TestAlert(None),
+            "security-code" => cmd = Cmd::SecurityCode,
             "--config" | "-c" => {
                 config_path = args.next().map(PathBuf::from).unwrap_or_else(|| usage())
             }
@@ -169,6 +175,18 @@ fn main() {
         .with_target(false)
         .init();
 
+    if let Cmd::SecurityCode = cmd {
+        // Needs no passwords, so it works without the env file loaded.
+        match tls::saved_code(&config::state_dir_in(&config_path)) {
+            Ok(code) => println!("{code}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let cfg = match Config::load(&config_path) {
         Ok(c) => Arc::new(c),
         Err(e) => {
@@ -186,12 +204,18 @@ fn main() {
         Cmd::Run => rt.block_on(run(cfg)),
         Cmd::CheckConfig => check_config(&config_path, &cfg),
         Cmd::TestAlert(cam) => rt.block_on(test_alert(cfg, cam)),
+        Cmd::SecurityCode => unreachable!("handled above"),
     }
 }
 
 fn check_config(path: &std::path::Path, cfg: &Config) {
     println!("{} is valid.\n", path.display());
-    println!("Dashboard:   http://{}", cfg.listen);
+    println!(
+        "Dashboard:   {}://{}{}",
+        if cfg.https { "https" } else { "http" },
+        cfg.listen,
+        if cfg.https { "" } else { " (NOT encrypted)" }
+    );
     let mounted = match &cfg.require_mount {
         Some(m) if storage::is_mount_point(m) => format!(" (drive at {} is mounted)", m.display()),
         Some(m) => format!(
@@ -207,7 +231,7 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
         None => "can't tell",
     };
     println!(
-        "Encrypted:   {enc}{}",
+        "Drive:       encrypted: {enc}{}",
         if cfg.require_encryption {
             " (required: nothing records unless it's encrypted)"
         } else {
@@ -387,7 +411,7 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
 }
 
 async fn test_alert(cfg: Arc<Config>, camera_id: Option<String>) {
-    let alerts = alerts::Alerts::new(cfg.clone());
+    let alerts = alerts::Alerts::new(cfg.clone(), None);
     let cam = match camera_id {
         Some(id) => match cfg.cameras.iter().find(|c| c.id == id) {
             Some(c) => Some(Camera::new(c.clone(), c.audio)),
@@ -408,7 +432,8 @@ async fn test_alert(cfg: Arc<Config>, camera_id: Option<String>) {
 }
 
 async fn run(cfg: Arc<Config>) {
-    let alerts = alerts::Alerts::new(cfg.clone());
+    let auth = auth::Auth::with_store(cfg.auth.clone(), cfg.state_dir().join("sessions.json"));
+    let alerts = alerts::Alerts::new(cfg.clone(), Some(auth.password_key()));
     let finisher = finisher::Finisher::new(cfg.clone());
     let app = Arc::new(web::App {
         finisher: finisher.clone(),
@@ -422,7 +447,7 @@ async fn run(cfg: Arc<Config>) {
                 cam
             })
             .collect(),
-        auth: auth::Auth::with_store(cfg.auth.clone(), cfg.state_dir().join("sessions.json")),
+        auth,
         cfg: cfg.clone(),
         alerts: alerts.clone(),
         started: std::time::Instant::now(),
@@ -516,17 +541,37 @@ async fn run(cfg: Arc<Config>) {
         });
     }
 
-    let listener = match tokio::net::TcpListener::bind(&cfg.listen).await {
+    let tls = if cfg.https {
+        match tls::load_or_make(&cfg.state_dir()) {
+            Ok((tls, code)) => {
+                tracing::info!("security code for the phone app: {code}");
+                Some(tls)
+            }
+            Err(e) => {
+                // Never fall back to plain HTTP without being told to.
+                tracing::error!("can't serve HTTPS: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        tracing::warn!(
+            "https = false: passwords and video go over the network unencrypted. \
+             The phone app needs HTTPS"
+        );
+        None
+    };
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let listener = match tls::Listener::bind(&cfg.listen, tls).await {
         Ok(l) => l,
         Err(e) => {
             tracing::error!("can't listen on {}: {e}", cfg.listen);
             std::process::exit(1);
         }
     };
-    tracing::info!("dashboard on http://{}", cfg.listen);
+    tracing::info!("dashboard on {scheme}://{}", cfg.listen);
 
     let server = axum::serve(
-        listener,
+        listener.tap_io(|_| {}),
         web::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal());

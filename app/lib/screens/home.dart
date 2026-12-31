@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -87,6 +88,11 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
       if (mounted) setState(() => _error = e.message);
+    } on HandshakeException {
+      if (mounted) {
+        setState(() => _error =
+            "This isn't the recorder this phone knows: its security code has changed. If you set it up again, sign out and in to check the new code.");
+      }
     } catch (_) {
       if (mounted) {
         setState(() => _error =

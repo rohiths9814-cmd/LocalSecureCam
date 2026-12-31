@@ -9,6 +9,10 @@ pub struct Config {
     /// Address the web server listens on.
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// Serve the dashboard and the app over HTTPS, with a certificate the Pi
+    /// makes itself. False only makes sense behind a proxy that does HTTPS.
+    #[serde(default = "yes")]
+    pub https: bool,
     /// Where footage is stored, e.g. a folder on the mounted pendrive/SSD.
     pub recordings_dir: PathBuf,
     /// If set, nothing is recorded unless this path is a mounted drive.
@@ -117,10 +121,7 @@ impl Config {
         cam.record_hours.as_deref().and_then(Hours::parse)
     }
     pub fn state_dir(&self) -> PathBuf {
-        self.state_dir
-            .clone()
-            .or_else(|| std::env::var_os("STATE_DIRECTORY").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("/var/lib/localsecurecam"))
+        state_dir_or_default(self.state_dir.clone())
     }
     pub fn keep_days(&self, camera_id: &str) -> i64 {
         self.cameras
@@ -501,6 +502,20 @@ fn default_ffmpeg() -> PathBuf {
 }
 fn yes() -> bool {
     true
+}
+
+fn state_dir_or_default(set: Option<PathBuf>) -> PathBuf {
+    set.or_else(|| std::env::var_os("STATE_DIRECTORY").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/var/lib/localsecurecam"))
+}
+
+/// The state folder a config file names, without checking the rest of it.
+pub fn state_dir_in(path: &Path) -> PathBuf {
+    let set = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+        .and_then(|t| t.get("state_dir")?.as_str().map(PathBuf::from));
+    state_dir_or_default(set)
 }
 
 impl Config {

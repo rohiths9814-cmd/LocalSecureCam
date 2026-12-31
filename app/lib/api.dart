@@ -9,6 +9,9 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'trust.dart';
+import 'video_proxy.dart';
+
 class ApiException implements Exception {
   ApiException(this.status, this.message);
   final int status;
@@ -108,7 +111,7 @@ class Api {
 
   static const _storage = FlutterSecureStorage();
 
-  /// e.g. http://192.168.31.10:8080
+  /// e.g. https://192.168.31.10:8080
   final String baseUrl;
   String? _cookie;
   String? _csrf;
@@ -126,9 +129,12 @@ class Api {
   ImageProvider image(Uri uri) =>
       NetworkImage(uri.toString(), headers: mediaHeaders);
 
+  /// The recorder's address as typed, tidied up. It's always https, also when
+  /// the address was typed or saved with http by an older version.
   static String normalise(String server) {
     var s = server.trim();
-    if (!s.startsWith('http://') && !s.startsWith('https://')) s = 'http://$s';
+    if (s.startsWith('http://')) s = s.substring('http://'.length);
+    if (!s.startsWith('https://')) s = 'https://$s';
     while (s.endsWith('/')) {
       s = s.substring(0, s.length - 1);
     }
@@ -141,6 +147,12 @@ class Api {
     final server = prefs.getString('server');
     final cookie = await _storage.read(key: 'cookie');
     if (server == null || cookie == null) return null;
+    // Saved by a version that didn't encrypt: sign in again, which checks
+    // the recorder's security code first.
+    if (!server.startsWith('https://')) {
+      await _storage.delete(key: 'cookie');
+      return null;
+    }
     final api = Api._(server, cookie, null);
     try {
       final s = await api._get('/api/session') as Map<String, dynamic>;
@@ -151,14 +163,18 @@ class Api {
     }
   }
 
+  /// The last recorder's address, the way people type it.
   static Future<String?> lastServer() async =>
-      (await SharedPreferences.getInstance()).getString('server');
+      (await SharedPreferences.getInstance())
+          .getString('server')
+          ?.replaceFirst(RegExp('^https?://'), '');
 
   static Future<String?> lastUser() async =>
       (await SharedPreferences.getInstance()).getString('username');
 
   /// Signs in. The password isn't stored; only the session cookie is,
-  /// in the phone's secure storage.
+  /// in the phone's secure storage. Check the recorder's certificate with
+  /// [Trust] first: this fails for one that hasn't been accepted.
   static Future<Api> login(
       String server, String username, String password) async {
     final base = normalise(server);
@@ -189,8 +205,12 @@ class Api {
     } catch (_) {}
     _cookie = null;
     _csrf = null;
+    await VideoProxy.stop();
     await _storage.delete(key: 'cookie');
   }
+
+  /// Where the phone's video player can play [uri] from.
+  Future<Uri> playable(Uri uri) => VideoProxy.local(uri, mediaHeaders);
 
   static String _error(http.Response res) {
     try {
@@ -335,6 +355,10 @@ class Api {
       final server = prefs.getString('server');
       final cookie = await _storage.read(key: 'cookie');
       if (server == null || cookie == null) return null;
+      if (!server.startsWith('https://')) return null;
+      // Away from home, another device can sit at the recorder's address.
+      // This makes sure the sign-in only ever goes to the recorder itself.
+      await Trust.load();
       final api = Api._(server, cookie, null);
       final res = await http.get(api.personPictureUri(camera, date, picture),
           headers: {'Cookie': cookie}).timeout(const Duration(seconds: 6));

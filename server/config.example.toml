@@ -7,6 +7,11 @@
 # Address and port for the dashboard. 0.0.0.0 means "any network interface".
 listen = "0.0.0.0:8080"
 
+# Encrypt the connection to the dashboard and the phone app, with a
+# certificate the Pi makes itself (see README, "The security code"). Only
+# turn this off behind a proxy that serves HTTPS. The phone app needs it.
+https = true
+
 # Where footage is stored: a folder on the mounted pendrive/SSD.
 recordings_dir = "/mnt/cctv/recordings"
 
@@ -57,7 +62,7 @@ username = "admin"
 session_days = 7
 max_failed_logins = 5
 lockout_minutes = 15
-secure_cookies = false    # set true if you serve the dashboard over HTTPS
+secure_cookies = false    # only for https = false behind an HTTPS proxy; https = true does this itself
 
 [alerts]
 # Push alerts to your phone through Telegram and/or ntfy (see README to set up).
