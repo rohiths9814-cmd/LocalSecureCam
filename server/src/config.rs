@@ -51,6 +51,8 @@ pub struct Config {
     pub home: HomeConfig,
     #[serde(default)]
     pub tamper: TamperConfig,
+    #[serde(default)]
+    pub tv: TvConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -71,6 +73,10 @@ pub struct CameraConfig {
     /// by backup instead of the full clip, to use less data.
     #[serde(default)]
     pub backup_url: Option<String>,
+    /// Optional low-quality stream for the TV page, for a few pictures a second
+    /// instead of one per keyframe of the main stream.
+    #[serde(default)]
+    pub tv_url: Option<String>,
     /// Start recording when the app starts.
     #[serde(default = "yes")]
     pub autostart: bool,
@@ -409,6 +415,25 @@ impl Default for TamperConfig {
     }
 }
 
+/// Pictures for the TV page (`/tv`), made only while a TV is showing it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TvConfig {
+    /// For cameras with a `tv_url`. 0 = only keyframes, the least work.
+    pub pictures_per_second: f64,
+    /// Pictures are shrunk to this height.
+    pub height: u32,
+}
+
+impl Default for TvConfig {
+    fn default() -> Self {
+        Self {
+            pictures_per_second: 2.0,
+            height: 720,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BackupConfig {
@@ -543,6 +568,9 @@ impl Config {
             if let Some(u) = &c.backup_url {
                 c.backup_url = Some(expand(u, lookup)?);
             }
+            if let Some(u) = &c.tv_url {
+                c.tv_url = Some(expand(u, lookup)?);
+            }
         }
         if let Some(t) = &mut self.alerts.telegram {
             t.bot_token = expand(&t.bot_token, lookup)?;
@@ -567,6 +595,7 @@ impl Config {
             plain(&c.url)
                 || c.motion_url.as_deref().is_some_and(plain)
                 || c.backup_url.as_deref().is_some_and(plain)
+                || c.tv_url.as_deref().is_some_and(plain)
         });
         if readable && any {
             tracing::warn!(
@@ -578,7 +607,7 @@ impl Config {
         }
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.cameras.is_empty() {
             return Err("config has no [[cameras]]".into());
         }
@@ -642,6 +671,13 @@ impl Config {
                     c.id
                 ));
             }
+        }
+        let per_second = self.tv.pictures_per_second;
+        if per_second != 0.0 && !(0.1..=10.0).contains(&per_second) {
+            return Err("[tv] pictures_per_second must be 0, or between 0.1 and 10".into());
+        }
+        if !(240..=2160).contains(&self.tv.height) {
+            return Err("[tv] height must be between 240 and 2160".into());
         }
         if self.retention.keep_days < 1 {
             return Err("retention.keep_days must be at least 1".into());

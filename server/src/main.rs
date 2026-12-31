@@ -25,6 +25,7 @@ mod storage;
 mod summary;
 mod tamper;
 mod tls;
+mod tv;
 mod web;
 mod zones;
 
@@ -282,6 +283,13 @@ fn check_config(path: &std::path::Path, cfg: &Config) {
                 }
             );
         }
+        if let Some(u) = &c.tv_url {
+            println!(
+                "  {:<10} pictures for the TV page from {}",
+                "",
+                camera::redact(u)
+            );
+        }
     }
     let a = &cfg.alerts;
     let mut services = Vec::new();
@@ -435,18 +443,20 @@ async fn run(cfg: Arc<Config>) {
     let auth = auth::Auth::with_store(cfg.auth.clone(), cfg.state_dir().join("sessions.json"));
     let alerts = alerts::Alerts::new(cfg.clone(), Some(auth.password_key()));
     let finisher = finisher::Finisher::new(cfg.clone());
+    let cameras: Vec<_> = cfg
+        .cameras
+        .iter()
+        .map(|c| {
+            let cam = Camera::new(c.clone(), camera::initial_audio(&cfg, c));
+            cam.set_zones(camera::initial_zones(&cfg, &c.id));
+            cam
+        })
+        .collect();
     let app = Arc::new(web::App {
         finisher: finisher.clone(),
         exporter: export::Exporter::new(),
-        cameras: cfg
-            .cameras
-            .iter()
-            .map(|c| {
-                let cam = Camera::new(c.clone(), camera::initial_audio(&cfg, c));
-                cam.set_zones(camera::initial_zones(&cfg, &c.id));
-                cam
-            })
-            .collect(),
+        tv: tv::Tv::new(cfg.clone(), &cameras),
+        cameras,
         auth,
         cfg: cfg.clone(),
         alerts: alerts.clone(),
@@ -574,7 +584,13 @@ async fn run(cfg: Arc<Config>) {
         listener.tap_io(|_| {}),
         web::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal());
+    .with_graceful_shutdown({
+        let app = app.clone();
+        async move {
+            shutdown_signal().await;
+            app.tv.close();
+        }
+    });
     if let Err(e) = server.await {
         tracing::error!("web server error: {e}");
     }

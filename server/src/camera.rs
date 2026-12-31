@@ -179,6 +179,7 @@ impl Camera {
             c.url = crate::finder::with_host(&c.url, &h);
             c.motion_url = c.motion_url.map(|u| crate::finder::with_host(&u, &h));
             c.backup_url = c.backup_url.map(|u| crate::finder::with_host(&u, &h));
+            c.tv_url = c.tv_url.map(|u| crate::finder::with_host(&u, &h));
         }
         c
     }
@@ -251,7 +252,7 @@ async fn wait_until_wanted(rx: &mut watch::Receiver<bool>) -> bool {
 
 /// Asks ffmpeg to finish cleanly (SIGTERM closes the current file properly),
 /// and kills it if it hasn't exited after 5 seconds.
-async fn terminate(child: &mut Child) {
+pub async fn terminate(child: &mut Child) {
     if let Some(pid) = child.id() {
         // SAFETY: sending a signal to our own child process.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
@@ -266,7 +267,7 @@ async fn terminate(child: &mut Child) {
 }
 
 /// Reads ffmpeg output line by line. `on_line` returns true for lines worth logging.
-fn read_lines<R, F>(reader: R, mut on_line: F)
+pub fn read_lines<R, F>(reader: R, mut on_line: F)
 where
     R: AsyncRead + Unpin + Send + 'static,
     F: FnMut(&str) + Send + 'static,

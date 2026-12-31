@@ -2,7 +2,7 @@
 
 A small recorder (NVR) for IP cameras, built to run on a Raspberry Pi. It records each RTSP camera to 5-minute MP4 files on a mounted drive, and serves a web dashboard with:
 
-- **Live view** of each camera in the browser.
+- **Live view** of each camera in the browser, and a light picture view for a TV.
 - **Playback**: a 24-hour timeline per day, a clip list, download links, and auto-play of the next clip.
 - **Motion detection**: motion events are saved next to the recordings, marked on the timeline and clip list, with a "motion only" filter.
 - **Login**: a password-protected dashboard over HTTPS, with lockout after repeated wrong passwords.
@@ -412,6 +412,26 @@ Then reboot, check `lsblk` shows `cctv` mounted on `/mnt/cctv`, make the folder 
 
 What it protects, honestly: with the key file on the SD card, someone who takes the **pendrive alone** can't watch anything, but someone who takes the **whole Pi** can. To protect against that too, leave out the key file and the `/etc/crypttab` line (and add `noauto` to the options in the fstab line) and unlock by hand after each reboot (`sudo cryptsetup open /dev/sda1 cctv && sudo mount /mnt/cctv`); nothing records until you do. Keep the passphrase safe: without it and the key file, the footage can't be recovered.
 
+## On a TV
+
+Open `https://<pi-address>:8080/tv` in the TV's browser. It shows every camera as a run of still pictures, which any TV can display, and which cost the Pi far less than making video for it.
+
+- **Signing in:** the TV has a sign-in of its own that can only watch. It can't open recordings or change anything, so it doesn't matter who picks up the remote. It lasts 180 days, or until the password changes.
+- **Certificate:** the TV warns about it once, like any browser (see "HTTPS and the security code"). Choose to go on.
+- **One camera on the whole screen:** press it, and press again to go back.
+- **An old picture is marked:** if nothing new comes for 15 seconds, the page says since when, so you don't take a frozen picture for live.
+
+Pictures are made only while a TV is showing the page, and stop 15 seconds after it closes. Several TVs share the same pictures. By default they come from the live view, one for each keyframe (about every 2 to 4 seconds, depending on the camera), so the camera needs no extra connection. For a smoother view, give the camera's low-quality stream:
+
+```toml
+[[cameras]]
+tv_url = "rtsp://192.168.31.196:554/live/ch00_1"
+```
+
+That makes 2 pictures a second. Change it with `pictures_per_second` under `[tv]` (0 means keyframes only, the least work), and the picture size with `height`. If that stream gives no pictures, the page goes back to the live view. A camera with `person_rotate` is shown upright.
+
+On a test computer the Pi's part of the work took 3 to 4% of one processor core per camera. A Pi's cores are slower, so expect a few times that; `top` on the Pi shows it as `ffmpeg` while the TV is on.
+
 ## Phone app
 
 `app/` has a Flutter app for Android (it should also build for iPhone) with live view, an **Alerts** tab with everyone the Pi has seen, phone notifications through Firebase (see *Alerts in the phone app*), recordings with thumbnails and Person tags (save any clip to the phone's gallery with the download button), the health summary and the motion alerts on/paused switch. It signs in with the same username and password as the dashboard. See `app/README.md` to build it.
@@ -449,6 +469,7 @@ All `/api` routes need a signed-in session. Changing requests (`POST`) also need
 | DELETE | `/api/cameras/{id}/recordings/{file}` | Delete a finished clip and its thumbnail |
 | GET | `/api/cameras/{id}/events?date=YYYY-MM-DD` | Motion events for a day |
 | GET | `/api/cameras/{id}/live/index.m3u8` | Live HLS stream |
+| GET | `/api/cameras/{id}/picture` | The camera's next picture (JPEG) for the TV page; waits up to 8 seconds for it |
 | GET | `/api/cameras/{id}/thumbs/{file}` | Thumbnail (JPEG) of a clip |
 | GET | `/api/cameras/{id}/verify?date=YYYY-MM-DD` | Re-hash a day's clips and check the hash chain |
 | POST | `/api/cameras/{id}/export` | Export `{"from": "YYYY-MM-DDTHH:MM:SS", "to": ...}` as one MP4 and a report |

@@ -8,7 +8,7 @@ use crate::health;
 use crate::library::{self, DATE_FMT, parse_date};
 use crate::motion::{self, MotionEvent};
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -29,6 +29,7 @@ pub struct App {
     pub alerts: Arc<Alerts>,
     pub finisher: Arc<crate::finisher::Finisher>,
     pub exporter: crate::export::Exporter,
+    pub tv: crate::tv::Tv,
     pub started: std::time::Instant,
 }
 
@@ -37,6 +38,8 @@ type Shared = Arc<App>;
 pub fn router(app: Shared) -> Router {
     let protected = Router::new()
         .route("/", get(index))
+        .route("/tv", get(tv_page))
+        .route("/api/cameras/{id}/picture", get(tv_picture))
         .route("/api/session", get(session_info))
         .route("/api/cameras", get(list_cameras))
         .route("/api/cameras/{id}/start", post(start_camera))
@@ -118,7 +121,9 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 /// A browser always sends Origin on a cross-site POST, so a mismatch with
-/// Host means another site is trying to submit to us.
+/// Host means another site is trying to submit to us. Some browsers, on TVs
+/// mostly, hide the origin of our own page ("null"); its address in Referer
+/// then says the same, and another site can't make a browser put ours there.
 fn same_origin(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true;
@@ -127,9 +132,28 @@ fn same_origin(headers: &HeaderMap) -> bool {
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let origin_host = origin.split_once("://").map(|(_, h)| h).unwrap_or("");
-    !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+    let is_ours = |url: &str| {
+        let rest = url.split_once("://").map(|(_, r)| r).unwrap_or("");
+        let from = rest.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty() && from.eq_ignore_ascii_case(host)
+    };
+    is_ours(origin)
+        || headers
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_ours)
 }
+
+/// What a TV's sign-in may use: the TV page and what it shows, and signing
+/// out. Anyone in the room can pick up the remote, so no recordings, no
+/// settings, and nothing that changes anything.
+const TV_MAY: [&str; 5] = [
+    "/tv",
+    "/api/cameras",
+    "/api/cameras/{id}/picture",
+    "/api/session",
+    "/logout",
+];
 
 async fn require_login(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
     let token = cookie_value(req.headers(), COOKIE);
@@ -137,8 +161,22 @@ async fn require_login(State(app): State<Shared>, mut req: Request, next: Next) 
         if req.uri().path().starts_with("/api/") {
             return ApiError(StatusCode::UNAUTHORIZED, "login required").into_response();
         }
-        return Redirect::to("/login").into_response();
+        let to = if req.uri().path() == "/tv" {
+            "/login?tv"
+        } else {
+            "/login"
+        };
+        return Redirect::to(to).into_response();
     };
+    if session.view_only {
+        let route = req.extensions().get::<MatchedPath>().map(|p| p.as_str());
+        if route == Some("/") {
+            return Redirect::to("/tv").into_response();
+        }
+        if !route.is_some_and(|r| TV_MAY.contains(&r)) {
+            return ApiError(StatusCode::FORBIDDEN, "this sign-in can only watch").into_response();
+        }
+    }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         let token_ok = req
             .headers()
@@ -169,7 +207,9 @@ async fn security_headers(req: Request, next: Next) -> Response {
     };
     set("x-content-type-options", "nosniff");
     set("x-frame-options", "DENY");
-    set("referrer-policy", "no-referrer");
+    // Not "no-referrer": with that, browsers hide where our own sign-in form
+    // was sent from, and it's refused.
+    set("referrer-policy", "same-origin");
     set("content-security-policy", CSP);
     if is_api {
         set("cache-control", "no-store");
@@ -196,6 +236,10 @@ const LOGIN_HTML: &str = include_str!("../static/login.html");
 const APP_JS: &str = include_str!("../static/app.js");
 const STYLE_CSS: &str = include_str!("../static/style.css");
 const LOGIN_JS: &str = include_str!("../static/login.js");
+const TV_HTML: &str = include_str!("../static/tv.html");
+const TV_JS: &str = include_str!("../static/tv.js");
+const TV_CSS: &str = include_str!("../static/tv.css");
+const TV_LOGIN_HTML: &str = include_str!("../static/tv-login.html");
 
 fn page(body: &'static str) -> Response {
     (
@@ -212,8 +256,38 @@ async fn index() -> Response {
     page(INDEX_HTML)
 }
 
-async fn login_page() -> Response {
-    page(LOGIN_HTML)
+/// `/login?tv` and `/login?tv&error` are the TV's own sign-in page.
+fn for_tv(query: &RawQuery) -> bool {
+    query
+        .0
+        .as_deref()
+        .is_some_and(|q| q.split('&').any(|p| p == "tv"))
+}
+
+async fn login_page(query: RawQuery) -> Response {
+    page(if for_tv(&query) {
+        TV_LOGIN_HTML
+    } else {
+        LOGIN_HTML
+    })
+}
+
+async fn tv_page() -> Response {
+    page(TV_HTML)
+}
+
+/// The camera's next picture for the TV page. Waits for it, so a page that
+/// asks again after each one keeps pace with the camera.
+async fn tv_picture(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    camera(&app, &id)?;
+    let jpeg = app.tv.next_picture(&id).await.ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no picture right now",
+    ))?;
+    Ok(([(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response())
 }
 
 async fn static_file(Path(file): Path<String>) -> Response {
@@ -221,6 +295,8 @@ async fn static_file(Path(file): Path<String>) -> Response {
         "app.js" => ("text/javascript; charset=utf-8", APP_JS),
         "style.css" => ("text/css; charset=utf-8", STYLE_CSS),
         "login.js" => ("text/javascript; charset=utf-8", LOGIN_JS),
+        "tv.js" => ("text/javascript; charset=utf-8", TV_JS),
+        "tv.css" => ("text/css; charset=utf-8", TV_CSS),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     (
@@ -269,23 +345,29 @@ async fn check_login(app: &Shared, ip: std::net::IpAddr, user: &str, pw: &str) -
 async fn login(
     State(app): State<Shared>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    query: RawQuery,
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
+    let tv = for_tv(&query);
+    let again = |why: &str| {
+        let tv = if tv { "tv&" } else { "" };
+        Redirect::to(&format!("/login?{tv}{why}")).into_response()
+    };
     if !same_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
+        tracing::warn!(
+            "login: refused a form from {} that came from {:?}, not from our own page",
+            addr.ip(),
+            headers.get(header::ORIGIN)
+        );
+        return again("elsewhere");
     }
     if let Err(locked) = check_login(&app, addr.ip(), &form.username, &form.password).await {
-        return Redirect::to(if locked {
-            "/login?locked"
-        } else {
-            "/login?error"
-        })
-        .into_response();
+        return again(if locked { "locked" } else { "error" });
     }
-    let (token, _) = app.auth.create_session();
-    let cookie = session_cookie(&app, &token, app.auth.session_max_age().as_secs());
-    let mut res = Redirect::to("/").into_response();
+    let (token, _) = app.auth.create_session(tv);
+    let cookie = session_cookie(&app, &token, app.auth.session_max_age(tv).as_secs());
+    let mut res = Redirect::to(if tv { "/tv" } else { "/" }).into_response();
     res.headers_mut().insert(header::SET_COOKIE, cookie);
     res
 }
@@ -312,8 +394,8 @@ async fn api_login(
         }
         .into_response();
     }
-    let (token, session) = app.auth.create_session();
-    let cookie = session_cookie(&app, &token, app.auth.session_max_age().as_secs());
+    let (token, session) = app.auth.create_session(false);
+    let cookie = session_cookie(&app, &token, app.auth.session_max_age(false).as_secs());
     let mut res =
         Json(json!({ "username": session.username, "csrfToken": session.csrf })).into_response();
     res.headers_mut().insert(header::SET_COOKIE, cookie);
@@ -1088,6 +1170,27 @@ mod tests {
             HeaderValue::from_static("https://evil.example"),
         );
         assert!(!same_origin(&h));
+        // A TV that hides where the form came from, but still says which page.
+        h.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!same_origin(&h));
+        let referer = |v| HeaderValue::from_static(v);
+        h.insert(
+            header::REFERER,
+            referer("https://192.168.31.10:8080/login?tv"),
+        );
+        assert!(same_origin(&h));
+        h.insert(
+            header::REFERER,
+            referer("https://evil.example/192.168.31.10:8080"),
+        );
+        assert!(!same_origin(&h));
+    }
+
+    #[test]
+    fn tv_sign_in_page() {
+        let q = |s: &str| for_tv(&RawQuery(Some(s.into())));
+        assert!(q("tv") && q("tv&error"));
+        assert!(!q("error") && !q("tvs") && !for_tv(&RawQuery(None)));
     }
 
     #[test]

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LocalSecureCam TV sign-in</title>
+  <link rel="stylesheet" href="/static/tv.css">
+  <script src="/static/login.js" defer></script>
+</head>
+<body class="signin">
+  <form method="post" action="/login?tv">
+    <h1>Watch your cameras on this TV</h1>
+    <p>This sign-in can only watch. It can't open recordings or change anything.</p>
+    <p id="login-msg" class="error" hidden></p>
+    <label for="username">Username</label>
+    <input id="username" name="username" autocomplete="username" autocapitalize="none" required autofocus>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Sign in</button>
+  </form>
+</body>
+</html>

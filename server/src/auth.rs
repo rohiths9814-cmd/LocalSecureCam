@@ -18,11 +18,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 pub const COOKIE: &str = "lsc_session";
+/// How many days a TV stays signed in.
+const TV_DAYS: u64 = 180;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub username: String,
     pub csrf: String,
+    /// A TV's sign-in: it may only watch (see web.rs).
+    #[serde(default)]
+    pub view_only: bool,
     /// Unix time in seconds.
     expires: u64,
 }
@@ -173,8 +178,11 @@ impl Auth {
         &self.store_key
     }
 
-    pub fn session_max_age(&self) -> Duration {
-        Duration::from_secs(self.cfg.session_days.max(1) as u64 * 86_400)
+    /// How long a sign-in lasts. A TV's lasts longer, since it can only watch
+    /// and typing a password with a remote is slow.
+    pub fn session_max_age(&self, view_only: bool) -> Duration {
+        let days = self.cfg.session_days.max(1) as u64;
+        Duration::from_secs(86_400 * if view_only { days.max(TV_DAYS) } else { days })
     }
 
     /// Checks a username and password. Slow on purpose (Argon2), so call it
@@ -195,12 +203,13 @@ impl Auth {
         user_ok & pass_ok
     }
 
-    pub fn create_session(&self) -> (String, Session) {
+    pub fn create_session(&self, view_only: bool) -> (String, Session) {
         let token = random_token();
         let session = Session {
             username: self.cfg.username.clone(),
             csrf: random_token(),
-            expires: unix_now() + self.session_max_age().as_secs(),
+            view_only,
+            expires: unix_now() + self.session_max_age(view_only).as_secs(),
         };
         let mut sessions = self.sessions.lock().unwrap();
         let now = unix_now();
@@ -406,7 +415,7 @@ mod tests {
     #[test]
     fn sessions_work() {
         let a = auth();
-        let (token, s) = a.create_session();
+        let (token, s) = a.create_session(false);
         assert_eq!(a.session(&token).unwrap().csrf, s.csrf);
         a.end_session(&token);
         assert!(a.session(&token).is_none());
@@ -427,8 +436,8 @@ mod tests {
         let cfg = cfg_with("correct horse");
 
         let a = Auth::with_store(cfg.clone(), path.clone());
-        let (token, s) = a.create_session();
-        let (gone, _) = a.create_session();
+        let (token, s) = a.create_session(false);
+        let (gone, _) = a.create_session(false);
         a.end_session(&gone);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains(&token), "the token itself must not be saved");

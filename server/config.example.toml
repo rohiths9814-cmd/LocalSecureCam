@@ -48,6 +48,11 @@ enabled = true
 dir = "/dev/shm/localsecurecam-live"   # in RAM, so live view doesn't wear the SD card
 segment_seconds = 2
 
+# The TV page (/tv) shows still pictures, made only while a TV is watching.
+[tv]
+pictures_per_second = 2   # for cameras with a tv_url; 0 = keyframes only, the least work
+height = 720
+
 [motion]
 enabled = true
 threshold = 0.02          # 0 to 1; lower catches smaller movement (and more noise)
@@ -146,6 +151,8 @@ url = "rtsp://192.168.31.196:554/"
 # motion_url = "rtsp://192.168.31.196:554/stream2"
 # A low-quality stream for backup to upload instead of the full clip (less data):
 # backup_url = "rtsp://192.168.31.196:554/live/ch00_1"
+# The same kind of stream for the TV page, for 2 pictures a second (see README):
+# tv_url = "rtsp://192.168.31.196:554/live/ch00_1"
 # Optional, per camera:
 # keep_days = 14             # keep this camera's footage longer (default: retention.keep_days)
 # motion = false             # no motion detection on this camera
